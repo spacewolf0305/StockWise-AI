@@ -8,7 +8,7 @@ An end-to-end, modular AI/ML and GenAI application that helps small retail busin
 
 ## Key Features
 
-- **Defensive Sales Data Ingestion & SQLite Persistence (`utils/`):** Validates uploaded CSVs (size limits, UTF-8 checks, required schema), audits and repairs raw POS anomalies (missing values, negative typos, stray whitespace, duplicates) using causal forward-fill without future data leakage, and stores clean records in SQLite via parameterized queries.
+- **Defensive Sales Data Ingestion, Shopify Merger & SQLite Persistence (`utils/`):** Validates uploaded CSV and Excel (`.xlsx`) files, includes a **1-Click Shopify Orders + Products CSV Merger** (inheriting blank variant rows, skipping digital/untracked items, excluding cancelled orders, and filling zero-sales calendar days), audits and repairs raw POS anomalies without future data leakage, and stores clean records in SQLite via parameterized queries.
 - **Leakage-Free Time-Series Feature Engineering (`utils/feature_engineering.py`):** Builds 14 strictly causal features (linear trend, cyclical `sin`/`cos` day-of-week and month encodings, lag sales `1/7/14`, and `shift(1)` rolling 7-day and 28-day statistics) with verified batch/single-step parity.
 - **Honest Multi-Model Demand Forecasting (`models/`):** Benchmarks a **Naive Seasonal (`lag_7`)** baseline, **Scikit-learn Ridge Regression** (`Pipeline` with `StandardScaler`), **Random Forest Regressor**, and a custom **PyTorch `DemandMLP` neural network** (`1,025` parameters, `ReLU`, `Dropout`, `AdamW`, chronological early stopping) on the exact same 60-day chronological holdout window—selecting the lowest-MAE model per SKU rather than blindly forcing deep learning.
 - **Supply Chain Inventory Intelligence (`services/inventory_engine.py`):** Computes cycle-service-level safety stock ($SS = \lceil z \cdot \sigma_d \cdot \sqrt{L} \rceil$), reorder points ($ROP = \lceil D_L + SS \rceil$), days of supply, 4-tier urgency flags (`CRITICAL`, `HIGH`, `OVERSTOCK`, `HEALTHY`), and suggested reorder quantities with explicit assumptions.
@@ -99,9 +99,10 @@ StockWise-AI/
 ├── utils/
 │   ├── __init__.py
 │   ├── data_generator.py              # Reproducible multi-SKU retail sales + POS anomaly generator
-│   ├── data_loader.py                 # Defensive CSV ingestion, cleaning audit, and KPI summaries
-│   ├── database.py                    # Parameterized SQLite persistence layer
-│   └── feature_engineering.py         # 14 leakage-free time-series features + chronological split
+│   ├── data_loader.py                 # Defensive CSV/Excel ingestion, column mapper, cleaning audit
+│   ├── database.py                    # Parameterized auto-migrating SQLite persistence layer
+│   ├── feature_engineering.py         # 14 leakage-free time-series features + chronological split
+│   └── shopify_merger.py              # 1-click Shopify Orders + Products CSV merger
 ├── tests/
 │   ├── __init__.py
 │   ├── test_data_generator.py
@@ -140,7 +141,7 @@ Copy-Item .env.example .env
 python -m utils.data_generator
 python -m utils.database
 
-# 5. Run automated test suite (43 unit & integration tests)
+# 5. Run automated test suite (52 unit & integration tests)
 pytest -v
 
 # 6. Launch interactive dashboard

@@ -7,6 +7,7 @@ Run locally with:
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from utils.data_loader import (
     suggest_column_mapping,
 )
 from utils.database import DEFAULT_DB_PATH, load_sales_data, save_sales_data
+from utils.shopify_merger import build_demo_shopify_exports, merge_shopify_exports
 
 SAMPLE_CSV_PATH = Path("data/sample_sales.csv")
 
@@ -483,56 +485,129 @@ def main() -> None:
     # --- Sidebar: Data Ingestion & Policy Controls ---
     with st.sidebar:
         st.header("1. Sales Data")
-        uploaded_file = st.file_uploader(
-            "Upload CSV or Excel (.xlsx) sales export",
-            type=["csv", "xlsx"],
-            help=(
-                "Accepts Shopify, Excel, or custom exports! Required: date, product_id, "
-                "units_sold, current_stock. Optional: product_name, category, unit_price, "
-                "unit_cost, lead_time_days, supplier_name, moq, case_pack_size."
-            ),
+        upload_mode = st.radio(
+            "Upload Mode",
+            options=["Single CSV / Excel", "Shopify Dual Export (Orders + Products)"],
+            index=0,
         )
 
-        st.caption(
-            "🔒 **Private session:** Uploaded files stay in your browser session only — "
-            "never saved to a shared database or visible to other visitors."
-        )
+        if upload_mode == "Single CSV / Excel":
+            uploaded_file = st.file_uploader(
+                "Upload CSV or Excel (.xlsx) sales export",
+                type=["csv", "xlsx"],
+                help=(
+                    "Accepts Shopify, Excel, or custom exports! Required: date, product_id, "
+                    "units_sold, current_stock. Optional: product_name, category, unit_price, "
+                    "unit_cost, lead_time_days, supplier_name, moq, case_pack_size."
+                ),
+            )
 
-        if uploaded_file is not None:
-            file_signature = f"{uploaded_file.name}:{uploaded_file.size}"
-            if st.session_state.get("last_uploaded_sig") != file_signature:
-                try:
-                    raw_df = load_tabular_file(uploaded_file, filename=uploaded_file.name)
-                    normalized_cols = {str(c).strip().lower() for c in raw_df.columns}
-                    if all(req in normalized_cols for req in REQUIRED_COLUMNS):
-                        cleaned_df, report = clean_sales_data(raw_df)
-                        st.session_state["session_sales_df"] = cleaned_df
-                        st.session_state["last_uploaded_sig"] = file_signature
-                        st.session_state["last_cleaning_report"] = report
+            st.caption(
+                "🔒 **Private session:** Uploaded files stay in your browser session only — "
+                "never saved to a shared database or visible to other visitors."
+            )
+
+            if uploaded_file is not None:
+                file_signature = f"{uploaded_file.name}:{uploaded_file.size}"
+                if st.session_state.get("last_uploaded_sig") != file_signature:
+                    try:
+                        raw_df = load_tabular_file(uploaded_file, filename=uploaded_file.name)
+                        normalized_cols = {str(c).strip().lower() for c in raw_df.columns}
+                        if all(req in normalized_cols for req in REQUIRED_COLUMNS):
+                            cleaned_df, report = clean_sales_data(raw_df)
+                            st.session_state["session_sales_df"] = cleaned_df
+                            st.session_state["last_uploaded_sig"] = file_signature
+                            st.session_state["last_cleaning_report"] = report
+                            st.session_state.pop("last_shopify_merge_report", None)
+                            st.session_state.pop("pending_mapping_df", None)
+                            st.session_state.pop("pending_mapping_sig", None)
+                            st.success(f"Loaded {report.final_rows} clean rows privately in your session.")
+                        else:
+                            st.session_state["pending_mapping_df"] = raw_df
+                            st.session_state["pending_mapping_sig"] = file_signature
+                            st.session_state["pending_mapping_name"] = uploaded_file.name
+                            st.info("Custom columns detected — map them in the panel on the right.")
+                    except DataValidationError as exc:
+                        st.error(f"Upload Validation Error: {exc}")
+
+            st.download_button(
+                label="⬇️ Download Sample CSV Template",
+                data=build_sample_template_csv(),
+                file_name="stockwise_template.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+        else:
+            st.caption(
+                "Merge your **Shopify Orders CSV** (`Created at`, `Lineitem sku`, `Lineitem quantity`) "
+                "with your **Shopify Products CSV** (modern `URL handle`/`SKU`/`Inventory quantity` or classic `Variant SKU`)."
+            )
+            orders_upload = st.file_uploader(
+                "1) Shopify Orders CSV / XLSX",
+                type=["csv", "xlsx"],
+                key="shopify_orders_uploader",
+            )
+            products_upload = st.file_uploader(
+                "2) Shopify Products CSV / XLSX",
+                type=["csv", "xlsx"],
+                key="shopify_products_uploader",
+            )
+            sh_c1, sh_c2 = st.columns(2)
+            sh_lead = sh_c1.number_input("Lead Time (d)", min_value=1, max_value=90, value=7)
+            sh_moq = sh_c2.number_input("Default MOQ", min_value=1, max_value=10000, value=1)
+            sh_case = st.number_input("Default Case Pack", min_value=1, max_value=1000, value=1)
+            sh_excl_cancel = st.checkbox("Exclude cancelled orders", value=True)
+            st.caption("🔒 **Private session:** Both files are merged strictly in memory for your tab only.")
+
+            if st.button("🔗 Merge Shopify Exports", type="primary", width="stretch"):
+                if orders_upload is None or products_upload is None:
+                    st.warning("Please upload both an Orders file and a Products file.")
+                else:
+                    try:
+                        merged_df, clean_rep, merge_rep = merge_shopify_exports(
+                            orders_upload,
+                            products_upload,
+                            orders_filename=orders_upload.name,
+                            products_filename=products_upload.name,
+                            exclude_cancelled=sh_excl_cancel,
+                            default_lead_time_days=int(sh_lead),
+                            default_moq=int(sh_moq),
+                            default_case_pack_size=int(sh_case),
+                        )
+                        st.session_state["session_sales_df"] = merged_df
+                        st.session_state["last_cleaning_report"] = clean_rep
+                        st.session_state["last_shopify_merge_report"] = merge_rep
                         st.session_state.pop("pending_mapping_df", None)
                         st.session_state.pop("pending_mapping_sig", None)
-                        st.success(f"Loaded {report.final_rows} clean rows privately in your session.")
-                    else:
-                        st.session_state["pending_mapping_df"] = raw_df
-                        st.session_state["pending_mapping_sig"] = file_signature
-                        st.session_state["pending_mapping_name"] = uploaded_file.name
-                        st.info("Custom columns detected — map them in the panel on the right.")
-                except DataValidationError as exc:
-                    st.error(f"Upload Validation Error: {exc}")
+                        st.rerun()
+                    except DataValidationError as exc:
+                        st.error(f"Shopify Merge Error: {exc}")
 
-        st.download_button(
-            label="⬇️ Download Sample CSV Template",
-            data=build_sample_template_csv(),
-            file_name="stockwise_template.csv",
-            mime="text/csv",
-            width="stretch",
-        )
+            if st.button("🧪 Try Built-in Shopify Demo Pair", width="stretch"):
+                demo_orders, demo_products = build_demo_shopify_exports(days=120, seed=42)
+                merged_df, clean_rep, merge_rep = merge_shopify_exports(
+                    BytesIO(demo_orders),
+                    BytesIO(demo_products),
+                    orders_filename="demo_orders.csv",
+                    products_filename="demo_products.csv",
+                    exclude_cancelled=sh_excl_cancel,
+                    default_lead_time_days=int(sh_lead),
+                    default_moq=int(sh_moq),
+                    default_case_pack_size=int(sh_case),
+                )
+                st.session_state["session_sales_df"] = merged_df
+                st.session_state["last_cleaning_report"] = clean_rep
+                st.session_state["last_shopify_merge_report"] = merge_rep
+                st.session_state.pop("pending_mapping_df", None)
+                st.session_state.pop("pending_mapping_sig", None)
+                st.rerun()
 
         if st.button("Reset to Sample Dataset", width="stretch"):
             for key in (
                 "session_sales_df",
                 "last_uploaded_sig",
                 "last_cleaning_report",
+                "last_shopify_merge_report",
                 "pending_mapping_df",
                 "pending_mapping_sig",
             ):
@@ -720,6 +795,25 @@ def main() -> None:
         f"{total_reorder_units:,} units",
         f"{service_level:.0%} service level",
     )
+
+    if "last_shopify_merge_report" in st.session_state:
+        mrep = st.session_state["last_shopify_merge_report"]
+        with st.expander("🔗 Shopify Merge Audit Report", expanded=True):
+            st.write(
+                f"Products rows read: **{mrep.products_rows_read}** | "
+                f"Tracked SKUs: **{mrep.tracked_skus_found}** | "
+                f"Untracked/digital skipped: **{mrep.untracked_skus_skipped}** | "
+                f"Order rows read: **{mrep.order_rows_read}** | "
+                f"Cancelled excluded: **{mrep.cancelled_rows_excluded}** | "
+                f"Matched SKUs: **{mrep.matched_skus}** | "
+                f"Daily rows built: **{mrep.final_daily_rows}** "
+                f"(`{mrep.date_start}` → `{mrep.date_end}`)"
+            )
+            if mrep.unmatched_order_skus:
+                sample_unmatched = ", ".join(mrep.unmatched_order_skus[:10])
+                st.caption(
+                    f"Order SKUs skipped (not tracked in Products CSV): `{sample_unmatched}`"
+                )
 
     if "last_cleaning_report" in st.session_state:
         rep = st.session_state["last_cleaning_report"]
