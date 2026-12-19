@@ -34,6 +34,22 @@ flowchart TD
 
 ---
 
+## Dashboard Screenshots
+
+### 1. Executive Inventory Overview & Reorder Plan
+![Inventory Overview](docs/screenshots/01_overview.png)
+
+### 2. Product-Level Demand Forecast (Historical Actuals vs. 30-Day Prediction)
+![Product Forecast](docs/screenshots/02_forecast.png)
+
+### 3. Honest Model Evaluation (Scikit-learn Baselines vs. PyTorch MLP)
+![Model Evaluation](docs/screenshots/03_model_eval.png)
+
+### 4. Grounded AI Inventory Advisor (Structured Recommendations & Q&A)
+![AI Inventory Advisor](docs/screenshots/04_ai_advisor.png)
+
+---
+
 ## Model Evaluation Results (Actual 60-Day Chronological Holdout)
 
 Evaluated on `data/sample_sales.csv` (18 months: `2024-07-01` to `2025-12-31`; 6 retail SKUs; `461` training days + `60` held-out test days per SKU after 28-day rolling warm-up):
@@ -63,6 +79,12 @@ StockWise-AI/
 ├── data/
 │   ├── .gitkeep
 │   └── sample_sales.csv               # Deterministic 18-month retail dataset (3,299 raw rows)
+├── docs/
+│   └── screenshots/
+│       ├── 01_overview.png            # Tab 1: Executive KPIs & prioritized risk table
+│       ├── 02_forecast.png            # Tab 2: Historical actuals vs. 30-day forecast
+│       ├── 03_model_eval.png          # Tab 3: 4-model holdout metrics & MAE comparison
+│       └── 04_ai_advisor.png          # Tab 4: Grounded Gemini structured recommendations
 ├── models/
 │   ├── __init__.py
 │   ├── metrics.py                     # Shared MAE, RMSE, WAPE, zero-safe MAPE, R2
