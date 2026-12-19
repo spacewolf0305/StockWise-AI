@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables & secrets (never commit real API keys)
+.env
+.env.local
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local databases & user-uploaded runtime data
+*.db
+*.sqlite
+*.sqlite3
+data/uploads/
+
+# Locally saved model artifacts
+models/saved/
+*.pt
+*.pth
+*.joblib
+*.pkl
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

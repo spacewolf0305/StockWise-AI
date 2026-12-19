@@ -1,0 +1,22 @@
+# Data processing & numerical computing
+pandas>=2.2.3
+numpy>=2.1.0
+
+# Classical machine learning (Phase 3 baseline)
+scikit-learn>=1.5.2
+
+# Deep learning (Phase 4 PyTorch neural network)
+torch>=2.6.0
+
+# GenAI integration (Phase 6 official Google Gemini SDK)
+google-genai>=1.0.0
+
+# Interactive dashboard & visualization (Phase 7)
+streamlit>=1.40.0
+plotly>=5.24.0
+
+# Environment & secret management
+python-dotenv>=1.0.1
+
+# Automated testing
+pytest>=8.3.0
