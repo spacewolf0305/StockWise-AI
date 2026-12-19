@@ -1,5 +1,7 @@
 # StockWise AI — Retail Inventory & Demand Intelligence Platform
 
+**Live Demo:** [https://stockwise-ai-retail.streamlit.app/](https://stockwise-ai-retail.streamlit.app/) *(Free Fast Mode ~2s — supports CSV & Excel `.xlsx` uploads, Shopify column mapping, and MOQ/case-pack Purchase Orders)*
+
 An end-to-end, modular AI/ML and GenAI application that helps small retail businesses clean historical POS sales data, forecast 7-day and 30-day product demand, flag stockout and overstock risks, calculate safety-stock-backed reorder quantities, and explain recommendations in plain English using the Google Gemini API.
 
 ---
