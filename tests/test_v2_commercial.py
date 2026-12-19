@@ -171,3 +171,15 @@ def test_sqlite_auto_migrates_legacy_8_column_database(tmp_path: Path) -> None:
     assert reloaded.iloc[0]["supplier_name"] == "New Vendor"
     assert int(reloaded.iloc[0]["moq"]) == 24
     assert int(reloaded.iloc[0]["case_pack_size"]) == 6
+
+
+def test_app_uploads_stay_isolated_in_session_state() -> None:
+    """User uploads in app.py stay in st.session_state and never overwrite shared SQLite."""
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    source = app_path.read_text(encoding="utf-8")
+
+    assert 'st.session_state["session_sales_df"]' in source
+    assert "Private session:" in source
+    # save_sales_data() should appear ONLY once (seeding the public sample dataset)
+    assert source.count("save_sales_data(") == 1
+

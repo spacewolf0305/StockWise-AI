@@ -493,6 +493,11 @@ def main() -> None:
             ),
         )
 
+        st.caption(
+            "🔒 **Private session:** Uploaded files stay in your browser session only — "
+            "never saved to a shared database or visible to other visitors."
+        )
+
         if uploaded_file is not None:
             file_signature = f"{uploaded_file.name}:{uploaded_file.size}"
             if st.session_state.get("last_uploaded_sig") != file_signature:
@@ -501,13 +506,12 @@ def main() -> None:
                     normalized_cols = {str(c).strip().lower() for c in raw_df.columns}
                     if all(req in normalized_cols for req in REQUIRED_COLUMNS):
                         cleaned_df, report = clean_sales_data(raw_df)
-                        save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
+                        st.session_state["session_sales_df"] = cleaned_df
                         st.session_state["last_uploaded_sig"] = file_signature
                         st.session_state["last_cleaning_report"] = report
                         st.session_state.pop("pending_mapping_df", None)
                         st.session_state.pop("pending_mapping_sig", None)
-                        st.cache_data.clear()
-                        st.success(f"Loaded {report.final_rows} clean rows into SQLite.")
+                        st.success(f"Loaded {report.final_rows} clean rows privately in your session.")
                     else:
                         st.session_state["pending_mapping_df"] = raw_df
                         st.session_state["pending_mapping_sig"] = file_signature
@@ -525,17 +529,15 @@ def main() -> None:
         )
 
         if st.button("Reset to Sample Dataset", width="stretch"):
-            if SAMPLE_CSV_PATH.exists():
-                cleaned_df, report = load_and_clean_sales_csv(SAMPLE_CSV_PATH)
-                save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
-                st.session_state["last_uploaded_sig"] = None
-                st.session_state["last_cleaning_report"] = report
-                st.session_state.pop("pending_mapping_df", None)
-                st.session_state.pop("pending_mapping_sig", None)
-                st.cache_data.clear()
-                st.rerun()
-            else:
-                st.warning("Run 'python -m utils.data_generator' to create data/sample_sales.csv.")
+            for key in (
+                "session_sales_df",
+                "last_uploaded_sig",
+                "last_cleaning_report",
+                "pending_mapping_df",
+                "pending_mapping_sig",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
 
         st.divider()
         st.header("2. Inventory Policy")
@@ -637,12 +639,11 @@ def main() -> None:
                             mapped_df,
                             aggregate_order_rows=aggregate_orders,
                         )
-                        save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
+                        st.session_state["session_sales_df"] = cleaned_df
                         st.session_state["last_uploaded_sig"] = st.session_state.get("pending_mapping_sig")
                         st.session_state["last_cleaning_report"] = report
                         st.session_state.pop("pending_mapping_df", None)
                         st.session_state.pop("pending_mapping_sig", None)
-                        st.cache_data.clear()
                         st.rerun()
                     except DataValidationError as exc:
                         st.error(f"Validation Error: {exc}")
@@ -651,8 +652,11 @@ def main() -> None:
                 st.session_state.pop("pending_mapping_sig", None)
                 st.rerun()
 
-    # --- Load Cleaned Data from SQLite ---
-    sales_df = ensure_database_seeded()
+    # --- Load Private Session Upload or Default Public Sample Dataset ---
+    if "session_sales_df" in st.session_state:
+        sales_df = st.session_state["session_sales_df"]
+    else:
+        sales_df = ensure_database_seeded()
     if sales_df.empty:
         st.warning(
             "No sales data found. Upload a valid CSV in the sidebar or run `python -m utils.data_generator`."
