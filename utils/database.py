@@ -2,6 +2,8 @@
 
 Uses Python's built-in sqlite3 module with:
 - Schema-level constraints (composite PRIMARY KEY and CHECK constraints)
+- Automatic schema migration for v2 purchasing columns (unit_cost,
+  supplier_name, moq, case_pack_size)
 - Parameterized SQL queries (? placeholders) to prevent SQL injection
 - Explicit connection closing (safe on Windows) and atomic transactions
 """
@@ -28,6 +30,15 @@ TABLE_COLUMNS: tuple[str, ...] = (
     "lead_time_days",
 )
 
+V2_PURCHASING_COLUMNS: tuple[str, ...] = (
+    "unit_cost",
+    "supplier_name",
+    "moq",
+    "case_pack_size",
+)
+
+ALL_DB_COLUMNS: tuple[str, ...] = TABLE_COLUMNS + V2_PURCHASING_COLUMNS
+
 CREATE_SALES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS sales_records (
     product_id TEXT NOT NULL,
@@ -38,9 +49,20 @@ CREATE TABLE IF NOT EXISTS sales_records (
     unit_price REAL NOT NULL CHECK (unit_price >= 0),
     current_stock INTEGER NOT NULL CHECK (current_stock >= 0),
     lead_time_days INTEGER NOT NULL CHECK (lead_time_days >= 1),
+    unit_cost REAL NOT NULL DEFAULT 0.0 CHECK (unit_cost >= 0),
+    supplier_name TEXT NOT NULL DEFAULT 'Default Supplier',
+    moq INTEGER NOT NULL DEFAULT 1 CHECK (moq >= 1),
+    case_pack_size INTEGER NOT NULL DEFAULT 1 CHECK (case_pack_size >= 1),
     PRIMARY KEY (product_id, date)
 );
 """
+
+MIGRATION_ALTERS: dict[str, str] = {
+    "unit_cost": "ALTER TABLE sales_records ADD COLUMN unit_cost REAL NOT NULL DEFAULT 0.0 CHECK (unit_cost >= 0);",
+    "supplier_name": "ALTER TABLE sales_records ADD COLUMN supplier_name TEXT NOT NULL DEFAULT 'Default Supplier';",
+    "moq": "ALTER TABLE sales_records ADD COLUMN moq INTEGER NOT NULL DEFAULT 1 CHECK (moq >= 1);",
+    "case_pack_size": "ALTER TABLE sales_records ADD COLUMN case_pack_size INTEGER NOT NULL DEFAULT 1 CHECK (case_pack_size >= 1);",
+}
 
 CREATE_DATE_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_sales_records_date
@@ -56,19 +78,34 @@ INSERT OR REPLACE INTO sales_records (
     units_sold,
     unit_price,
     current_stock,
-    lead_time_days
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+    lead_time_days,
+    unit_cost,
+    supplier_name,
+    moq,
+    case_pack_size
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 """
 
 
+def _migrate_schema_if_needed(conn: sqlite3.Connection) -> None:
+    """Safely add v2 purchasing columns to older SQLite databases."""
+    existing_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(sales_records);").fetchall()
+    }
+    for col_name, alter_sql in MIGRATION_ALTERS.items():
+        if col_name not in existing_cols:
+            conn.execute(alter_sql)
+
+
 def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> Path:
-    """Create the SQLite database file and sales_records schema if absent."""
+    """Create the SQLite database file and migrate sales_records schema if needed."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with closing(sqlite3.connect(path)) as conn:
         with conn:
             conn.execute(CREATE_SALES_TABLE_SQL)
+            _migrate_schema_if_needed(conn)
             conn.execute(CREATE_DATE_INDEX_SQL)
 
     return path
@@ -81,14 +118,8 @@ def save_sales_data(
 ) -> int:
     """Persist a cleaned sales DataFrame to SQLite atomically.
 
-    Args:
-        df: Cleaned sales DataFrame containing TABLE_COLUMNS.
-        db_path: Target SQLite database file path.
-        replace_existing: If True, replaces all existing rows inside the same
-            transaction. If False, upserts rows by (product_id, date).
-
-    Returns:
-        Number of rows written.
+    Requires the 8 core TABLE_COLUMNS and populates safe defaults if optional
+    v2 purchasing columns are absent.
     """
     missing = [col for col in TABLE_COLUMNS if col not in df.columns]
     if missing:
@@ -97,6 +128,27 @@ def save_sales_data(
     path = init_db(db_path)
 
     date_strings = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+    unit_cost_series = (
+        df["unit_cost"].astype(float)
+        if "unit_cost" in df.columns
+        else pd.Series(0.0, index=df.index)
+    )
+    supplier_series = (
+        df["supplier_name"].astype(str)
+        if "supplier_name" in df.columns
+        else pd.Series("Default Supplier", index=df.index)
+    )
+    moq_series = (
+        df["moq"].astype(int)
+        if "moq" in df.columns
+        else pd.Series(1, index=df.index)
+    )
+    case_pack_series = (
+        df["case_pack_size"].astype(int)
+        if "case_pack_size" in df.columns
+        else pd.Series(1, index=df.index)
+    )
+
     records = list(
         zip(
             df["product_id"].astype(str),
@@ -107,6 +159,10 @@ def save_sales_data(
             df["unit_price"].astype(float),
             df["current_stock"].astype(int),
             df["lead_time_days"].astype(int),
+            unit_cost_series,
+            supplier_series,
+            moq_series,
+            case_pack_series,
         )
     )
 
@@ -130,7 +186,8 @@ def load_sales_data(
 
     query = (
         "SELECT date, product_id, product_name, category, "
-        "units_sold, unit_price, current_stock, lead_time_days "
+        "units_sold, unit_price, current_stock, lead_time_days, "
+        "unit_cost, supplier_name, moq, case_pack_size "
         "FROM sales_records"
     )
     conditions: list[str] = []
@@ -155,13 +212,17 @@ def load_sales_data(
         df = pd.read_sql_query(query, conn, params=params)
 
     if df.empty:
-        return pd.DataFrame(columns=list(TABLE_COLUMNS))
+        return pd.DataFrame(columns=list(ALL_DB_COLUMNS))
 
     df["date"] = pd.to_datetime(df["date"])
     df["units_sold"] = df["units_sold"].astype(int)
     df["unit_price"] = df["unit_price"].astype(float)
     df["current_stock"] = df["current_stock"].astype(int)
     df["lead_time_days"] = df["lead_time_days"].astype(int)
+    df["unit_cost"] = df["unit_cost"].astype(float)
+    df["supplier_name"] = df["supplier_name"].astype(str)
+    df["moq"] = df["moq"].astype(int)
+    df["case_pack_size"] = df["case_pack_size"].astype(int)
     return df
 
 

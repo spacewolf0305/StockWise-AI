@@ -1,6 +1,7 @@
 # Data processing & numerical computing
 pandas>=2.2.3
 numpy>=2.1.0
+openpyxl>=3.1.5
 
 # Classical machine learning (Phase 3 baseline)
 scikit-learn>=1.5.2

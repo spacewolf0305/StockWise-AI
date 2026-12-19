@@ -1,16 +1,15 @@
-"""Inventory risk assessment and reorder recommendation engine for StockWise AI.
+"""Inventory risk assessment, MOQ/case-pack rounding, and supplier PO engine.
 
 Combines historical demand volatility, winning ML/PyTorch demand forecasts,
-current stock on hand, and supplier lead times using transparent, textbook
-supply-chain formulas:
+current stock on hand, supplier lead times, and commercial purchasing rules:
 
 - Safety Stock:   SS = ceil(z * daily_sales_std * sqrt(lead_time_days))
 - Reorder Point:  ROP = ceil(lead_time_demand + SS)
-- Reorder Qty:    max(0, ceil(target_coverage_demand + SS) - current_stock)
-                  when current_stock <= ROP, else 0.
+- Base Reorder:   max(0, ceil(target_coverage_demand + SS) - current_stock)
+- Final Order:    Rounded up to satisfy supplier MOQ and case_pack_size.
 
 Every recommendation explicitly documents its underlying assumptions and
-limitations so business owners and the Phase 6 Gemini assistant never treat
+limitations so business owners and the Gemini assistant never treat
 forecasts as guaranteed.
 """
 
@@ -58,6 +57,14 @@ class InventoryRecommendation:
     target_coverage_days: int
     recommendation_summary: str
     assumptions: tuple[str, ...]
+    # v2 commercial purchasing fields (default-valued for backwards compatibility)
+    unit_cost: float = 0.0
+    supplier_name: str = "Default Supplier"
+    moq: int = 1
+    case_pack_size: int = 1
+    cases_to_order: int = 0
+    estimated_po_cost: float = 0.0
+    gross_margin_pct: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Convert recommendation into a clean dictionary for tables or LLM context."""
@@ -65,9 +72,14 @@ class InventoryRecommendation:
             "product_id": self.product_id,
             "product_name": self.product_name,
             "category": self.category,
+            "supplier_name": self.supplier_name,
             "current_stock": self.current_stock,
             "unit_price": self.unit_price,
+            "unit_cost": self.unit_cost,
+            "gross_margin_pct": self.gross_margin_pct,
             "lead_time_days": self.lead_time_days,
+            "moq": self.moq,
+            "case_pack_size": self.case_pack_size,
             "forecast_model_used": self.forecast_model_used,
             "model_mae": self.model_mae,
             "forecast_7d_units": self.forecast_7d_units,
@@ -80,6 +92,8 @@ class InventoryRecommendation:
             "days_of_supply": self.days_of_supply,
             "risk_level": self.risk_level,
             "suggested_reorder_qty": self.suggested_reorder_qty,
+            "cases_to_order": self.cases_to_order,
+            "estimated_po_cost": self.estimated_po_cost,
             "service_level": self.service_level,
             "target_coverage_days": self.target_coverage_days,
             "recommendation_summary": self.recommendation_summary,
@@ -127,14 +141,24 @@ def assess_sku_inventory(
     service_level: float = DEFAULT_SERVICE_LEVEL,
     target_coverage_days: int = DEFAULT_TARGET_COVERAGE_DAYS,
     overstock_days_threshold: float = DEFAULT_OVERSTOCK_DAYS,
+    unit_cost: float = 0.0,
+    supplier_name: str = "Default Supplier",
+    moq: int = 1,
+    case_pack_size: int = 1,
 ) -> InventoryRecommendation:
-    """Evaluate stockout/overstock risk and calculate reorder quantity for one SKU."""
+    """Evaluate stockout/overstock risk and MOQ/case-pack reorder quantity for one SKU."""
     if current_stock < 0:
         raise ValueError("current_stock cannot be negative.")
     if lead_time_days < 1:
         raise ValueError("lead_time_days must be at least 1.")
     if target_coverage_days < 1:
         raise ValueError("target_coverage_days must be at least 1.")
+    if unit_cost < 0:
+        raise ValueError("unit_cost cannot be negative.")
+    if moq < 1:
+        raise ValueError("moq must be at least 1.")
+    if case_pack_size < 1:
+        raise ValueError("case_pack_size must be at least 1.")
     if "predicted_units" not in forecast_30d_df.columns or forecast_30d_df.empty:
         raise ValueError("forecast_30d_df must be a non-empty DataFrame with 'predicted_units'.")
 
@@ -168,7 +192,7 @@ def assess_sku_inventory(
     else:
         days_of_supply = 999.0
 
-    # Risk classification and reorder quantity
+    # Risk classification and reorder quantity (applying MOQ and case-pack rounding)
     if current_stock <= lead_time_demand:
         risk_level = "CRITICAL"
     elif current_stock <= reorder_point:
@@ -180,9 +204,26 @@ def assess_sku_inventory(
 
     if risk_level in {"CRITICAL", "HIGH"}:
         target_stock_level = int(math.ceil(target_demand + safety_stock))
-        suggested_reorder_qty = max(0, target_stock_level - current_stock)
+        raw_reorder_qty = max(0, target_stock_level - current_stock)
+        if raw_reorder_qty > 0:
+            adjusted = max(raw_reorder_qty, moq)
+            suggested_reorder_qty = int(math.ceil(adjusted / case_pack_size) * case_pack_size)
+            cases_to_order = suggested_reorder_qty // case_pack_size
+        else:
+            suggested_reorder_qty = 0
+            cases_to_order = 0
     else:
         suggested_reorder_qty = 0
+        cases_to_order = 0
+
+    estimated_po_cost = round(suggested_reorder_qty * float(unit_cost), 2)
+    gross_margin_pct: float | None = (
+        round(((float(unit_price) - float(unit_cost)) / float(unit_price)) * 100.0, 1)
+        if (unit_price > 0 and unit_cost > 0)
+        else None
+    )
+
+    clean_supplier = str(supplier_name).strip() or "Default Supplier"
 
     if risk_level == "CRITICAL":
         summary = (
@@ -208,13 +249,17 @@ def assess_sku_inventory(
             f"sits comfortably above the reorder point ({reorder_point} units). No reorder needed today."
         )
 
-    assumptions = (
+    assumptions_list = [
         f"Cycle service level set to {service_level:.0%} (z = {z_score:.3f}), assuming roughly normal lead-time demand variability.",
         f"Supplier lead time is assumed constant at {lead_time_days} day(s); unexpected supplier delays are not modeled.",
         f"Demand variability uses historical daily sales std ({historical_daily_std:.2f} units/day).",
         f"Demand forecasts come from {forecast_model_used} (holdout MAE = {model_mae:.2f} units/day) and exclude unmodeled promotions or sudden market shocks.",
         f"Reorder quantities aim to replenish up to {target_coverage_days} days of forecasted demand plus {safety_stock} units of safety stock.",
-    )
+    ]
+    if moq > 1 or case_pack_size > 1:
+        assumptions_list.append(
+            f"Order quantity is adjusted for supplier MOQ ({moq} units) and rounded up to full case packs ({case_pack_size} units/case)."
+        )
 
     return InventoryRecommendation(
         product_id=product_id,
@@ -238,7 +283,14 @@ def assess_sku_inventory(
         service_level=service_level,
         target_coverage_days=target_coverage_days,
         recommendation_summary=summary,
-        assumptions=assumptions,
+        assumptions=tuple(assumptions_list),
+        unit_cost=round(float(unit_cost), 2),
+        supplier_name=clean_supplier,
+        moq=int(moq),
+        case_pack_size=int(case_pack_size),
+        cases_to_order=cases_to_order,
+        estimated_po_cost=estimated_po_cost,
+        gross_margin_pct=gross_margin_pct,
     )
 
 
@@ -267,6 +319,15 @@ def build_inventory_report(
         latest = group_df.iloc[-1]
         daily_std = float(group_df["units_sold"].std(ddof=1)) if len(group_df) > 1 else 0.0
 
+        unit_cost = float(latest["unit_cost"]) if "unit_cost" in latest.index else 0.0
+        supplier_name = (
+            str(latest["supplier_name"]) if "supplier_name" in latest.index else "Default Supplier"
+        )
+        moq = max(1, int(latest["moq"])) if "moq" in latest.index else 1
+        case_pack_size = (
+            max(1, int(latest["case_pack_size"])) if "case_pack_size" in latest.index else 1
+        )
+
         rec = assess_sku_inventory(
             product_id=pid,
             product_name=str(latest["product_name"]),
@@ -281,12 +342,65 @@ def build_inventory_report(
             service_level=service_level,
             target_coverage_days=target_coverage_days,
             overstock_days_threshold=overstock_days_threshold,
+            unit_cost=unit_cost,
+            supplier_name=supplier_name,
+            moq=moq,
+            case_pack_size=case_pack_size,
         )
         recommendations.append(rec)
 
     risk_priority = {"CRITICAL": 0, "HIGH": 1, "OVERSTOCK": 2, "HEALTHY": 3}
     recommendations.sort(key=lambda r: (risk_priority.get(r.risk_level, 99), r.days_of_supply))
     return recommendations
+
+
+def build_supplier_purchase_orders(
+    recommendations: list[InventoryRecommendation],
+) -> pd.DataFrame:
+    """Build a supplier-grouped purchase order table for all SKUs needing reorder."""
+    po_columns = [
+        "supplier_name",
+        "product_id",
+        "product_name",
+        "risk_level",
+        "order_units",
+        "case_pack_size",
+        "cases_to_order",
+        "moq",
+        "unit_cost",
+        "estimated_po_cost",
+        "lead_time_days",
+    ]
+    rows = [
+        {
+            "supplier_name": r.supplier_name,
+            "product_id": r.product_id,
+            "product_name": r.product_name,
+            "risk_level": r.risk_level,
+            "order_units": r.suggested_reorder_qty,
+            "case_pack_size": r.case_pack_size,
+            "cases_to_order": r.cases_to_order,
+            "moq": r.moq,
+            "unit_cost": r.unit_cost,
+            "estimated_po_cost": r.estimated_po_cost,
+            "lead_time_days": r.lead_time_days,
+        }
+        for r in recommendations
+        if r.suggested_reorder_qty > 0
+    ]
+
+    if not rows:
+        return pd.DataFrame(columns=po_columns)
+
+    risk_rank = {"CRITICAL": 0, "HIGH": 1, "OVERSTOCK": 2, "HEALTHY": 3}
+    po_df = pd.DataFrame(rows, columns=po_columns)
+    po_df["_risk_rank"] = po_df["risk_level"].map(risk_rank).fillna(99)
+    po_df = (
+        po_df.sort_values(["supplier_name", "_risk_rank", "product_id"])
+        .drop(columns=["_risk_rank"])
+        .reset_index(drop=True)
+    )
+    return po_df
 
 
 def main() -> None:

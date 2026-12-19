@@ -21,12 +21,22 @@ from services.genai_assistant import (
     StockWiseAssistant,
     build_inventory_context_payload,
 )
-from services.inventory_engine import InventoryRecommendation, build_inventory_report
+from services.inventory_engine import (
+    InventoryRecommendation,
+    build_inventory_report,
+    build_supplier_purchase_orders,
+)
 from utils.data_loader import (
+    ALL_CANONICAL_COLUMNS,
+    REQUIRED_COLUMNS,
     DataValidationError,
+    apply_column_mapping,
+    clean_sales_data,
     compute_product_summary,
     compute_sales_summary,
     load_and_clean_sales_csv,
+    load_tabular_file,
+    suggest_column_mapping,
 )
 from utils.database import DEFAULT_DB_PATH, load_sales_data, save_sales_data
 
@@ -419,6 +429,43 @@ def render_assistant_response(response: AssistantResponse) -> None:
             st.caption(response.status_note)
 
 
+def build_sample_template_csv() -> bytes:
+    """Return a clean downloadable CSV template demonstrating v2 purchasing columns."""
+    template_df = pd.DataFrame(
+        [
+            {
+                "date": "2025-12-30",
+                "product_id": "SKU-101",
+                "product_name": "Organic Green Tea (50g)",
+                "category": "Beverages",
+                "units_sold": 18,
+                "unit_price": 8.99,
+                "unit_cost": 4.25,
+                "current_stock": 145,
+                "lead_time_days": 5,
+                "supplier_name": "FreshLeaf Distributors",
+                "moq": 24,
+                "case_pack_size": 12,
+            },
+            {
+                "date": "2025-12-31",
+                "product_id": "SKU-101",
+                "product_name": "Organic Green Tea (50g)",
+                "category": "Beverages",
+                "units_sold": 21,
+                "unit_price": 8.99,
+                "unit_cost": 4.25,
+                "current_stock": 124,
+                "lead_time_days": 5,
+                "supplier_name": "FreshLeaf Distributors",
+                "moq": 24,
+                "case_pack_size": 12,
+            },
+        ]
+    )
+    return template_df.to_csv(index=False).encode("utf-8")
+
+
 def main() -> None:
     """Main Streamlit dashboard application entry point."""
     st.set_page_config(
@@ -437,23 +484,45 @@ def main() -> None:
     with st.sidebar:
         st.header("1. Sales Data")
         uploaded_file = st.file_uploader(
-            "Upload historical sales CSV",
-            type=["csv"],
-            help="Required columns: date, product_id, units_sold, current_stock. Optional: product_name, category, unit_price, lead_time_days.",
+            "Upload CSV or Excel (.xlsx) sales export",
+            type=["csv", "xlsx"],
+            help=(
+                "Accepts Shopify, Excel, or custom exports! Required: date, product_id, "
+                "units_sold, current_stock. Optional: product_name, category, unit_price, "
+                "unit_cost, lead_time_days, supplier_name, moq, case_pack_size."
+            ),
         )
 
         if uploaded_file is not None:
             file_signature = f"{uploaded_file.name}:{uploaded_file.size}"
             if st.session_state.get("last_uploaded_sig") != file_signature:
                 try:
-                    cleaned_df, report = load_and_clean_sales_csv(uploaded_file)
-                    save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
-                    st.session_state["last_uploaded_sig"] = file_signature
-                    st.session_state["last_cleaning_report"] = report
-                    st.cache_data.clear()
-                    st.success(f"Loaded {report.final_rows} clean rows into SQLite.")
+                    raw_df = load_tabular_file(uploaded_file, filename=uploaded_file.name)
+                    normalized_cols = {str(c).strip().lower() for c in raw_df.columns}
+                    if all(req in normalized_cols for req in REQUIRED_COLUMNS):
+                        cleaned_df, report = clean_sales_data(raw_df)
+                        save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
+                        st.session_state["last_uploaded_sig"] = file_signature
+                        st.session_state["last_cleaning_report"] = report
+                        st.session_state.pop("pending_mapping_df", None)
+                        st.session_state.pop("pending_mapping_sig", None)
+                        st.cache_data.clear()
+                        st.success(f"Loaded {report.final_rows} clean rows into SQLite.")
+                    else:
+                        st.session_state["pending_mapping_df"] = raw_df
+                        st.session_state["pending_mapping_sig"] = file_signature
+                        st.session_state["pending_mapping_name"] = uploaded_file.name
+                        st.info("Custom columns detected — map them in the panel on the right.")
                 except DataValidationError as exc:
-                    st.error(f"CSV Validation Error: {exc}")
+                    st.error(f"Upload Validation Error: {exc}")
+
+        st.download_button(
+            label="⬇️ Download Sample CSV Template",
+            data=build_sample_template_csv(),
+            file_name="stockwise_template.csv",
+            mime="text/csv",
+            width="stretch",
+        )
 
         if st.button("Reset to Sample Dataset", width="stretch"):
             if SAMPLE_CSV_PATH.exists():
@@ -461,6 +530,8 @@ def main() -> None:
                 save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
                 st.session_state["last_uploaded_sig"] = None
                 st.session_state["last_cleaning_report"] = report
+                st.session_state.pop("pending_mapping_df", None)
+                st.session_state.pop("pending_mapping_sig", None)
                 st.cache_data.clear()
                 st.rerun()
             else:
@@ -501,9 +572,14 @@ def main() -> None:
         st.header("3. Forecasting Engine")
         include_pytorch = st.checkbox(
             "Include PyTorch MLP comparison",
-            value=True,
-            help="Compares Naive, Ridge, Random Forest, and PyTorch DemandMLP on a 60-day chronological holdout.",
+            value=False,
+            help=(
+                "Fast mode (~2s) compares Naive, Ridge & Random Forest. "
+                "Toggle on to benchmark PyTorch DemandMLP (~30s)."
+            ),
         )
+        if not include_pytorch:
+            st.caption("⚡ Fast mode active (Naive, Ridge & Random Forest).")
 
         assistant = StockWiseAssistant()
         st.divider()
@@ -514,6 +590,66 @@ def main() -> None:
             st.info(
                 "Running in **Offline Fallback Mode**. Add `GEMINI_API_KEY` to your local `.env` file to enable live Gemini explanations."
             )
+
+    # --- Interactive Column Mapper for Custom Shopify / Excel Exports ---
+    if "pending_mapping_df" in st.session_state:
+        pending_df = st.session_state["pending_mapping_df"]
+        pending_name = st.session_state.get("pending_mapping_name", "uploaded file")
+        with st.expander(f"🧭 Map Columns for '{pending_name}' (Shopify / Excel Ready)", expanded=True):
+            st.caption(
+                "We auto-matched likely column names below. Confirm the 4 required fields "
+                "(date, product_id, units_sold, current_stock) and any optional purchasing fields."
+            )
+            source_cols = [str(c) for c in pending_df.columns]
+            suggested = suggest_column_mapping(source_cols)
+            none_label = "— Not mapped —"
+            options = [none_label] + source_cols
+            user_mapping: dict[str, str | None] = {}
+
+            map_cols = st.columns(3)
+            for idx, canonical in enumerate(ALL_CANONICAL_COLUMNS):
+                is_req = canonical in REQUIRED_COLUMNS
+                label = f"{canonical} *" if is_req else canonical
+                default_src = suggested.get(canonical)
+                default_idx = options.index(default_src) if default_src in options else 0
+                choice = map_cols[idx % 3].selectbox(
+                    label,
+                    options=options,
+                    index=default_idx,
+                    key=f"mapper_{canonical}_{st.session_state.get('pending_mapping_sig')}",
+                )
+                user_mapping[canonical] = None if choice == none_label else choice
+
+            aggregate_orders = st.checkbox(
+                "Aggregate multiple order rows per day (enable for Shopify Orders exports)",
+                value=False,
+            )
+
+            btn_col1, btn_col2 = st.columns([1, 4])
+            if btn_col1.button("Validate & Load Data", type="primary"):
+                missing_req = [r for r in REQUIRED_COLUMNS if user_mapping.get(r) is None]
+                if missing_req:
+                    st.error(f"Please map required field(s): {', '.join(missing_req)}")
+                else:
+                    try:
+                        mapped_df = apply_column_mapping(pending_df, user_mapping)
+                        cleaned_df, report = clean_sales_data(
+                            mapped_df,
+                            aggregate_order_rows=aggregate_orders,
+                        )
+                        save_sales_data(cleaned_df, db_path=DEFAULT_DB_PATH, replace_existing=True)
+                        st.session_state["last_uploaded_sig"] = st.session_state.get("pending_mapping_sig")
+                        st.session_state["last_cleaning_report"] = report
+                        st.session_state.pop("pending_mapping_df", None)
+                        st.session_state.pop("pending_mapping_sig", None)
+                        st.cache_data.clear()
+                        st.rerun()
+                    except DataValidationError as exc:
+                        st.error(f"Validation Error: {exc}")
+            if btn_col2.button("Cancel Upload"):
+                st.session_state.pop("pending_mapping_df", None)
+                st.session_state.pop("pending_mapping_sig", None)
+                st.rerun()
 
     # --- Load Cleaned Data from SQLite ---
     sales_df = ensure_database_seeded()
@@ -612,6 +748,7 @@ def main() -> None:
                     "Risk": RISK_BADGES.get(r.risk_level, r.risk_level),
                     "SKU": r.product_id,
                     "Product": r.product_name,
+                    "Supplier": r.supplier_name,
                     "Current Stock": r.current_stock,
                     "Days of Supply": r.days_of_supply,
                     "Lead Time (d)": r.lead_time_days,
@@ -619,7 +756,11 @@ def main() -> None:
                     "30d Forecast": r.forecast_30d_units,
                     "Safety Stock": r.safety_stock,
                     "Reorder Point": r.reorder_point,
+                    "MOQ": r.moq,
+                    "Case Pack": r.case_pack_size,
                     "Suggested Reorder": r.suggested_reorder_qty,
+                    "Cases": r.cases_to_order,
+                    "Est. PO Cost": r.estimated_po_cost,
                     "Winning Model": r.forecast_model_used,
                     "Holdout MAE": r.model_mae,
                 }
@@ -628,14 +769,27 @@ def main() -> None:
         )
         st.dataframe(action_df, width="stretch", hide_index=True)
 
+        dl_col1, dl_col2 = st.columns([1, 1])
         export_df = pd.DataFrame([r.to_dict() for r in recommendations]).drop(columns=["assumptions"])
-        st.download_button(
-            label="⬇️ Download Reorder Plan (CSV)",
+        dl_col1.download_button(
+            label="⬇️ Download Full Reorder Plan (CSV)",
             data=export_df.to_csv(index=False).encode("utf-8"),
             file_name="stockwise_reorder_plan.csv",
             mime="text/csv",
             width="content",
         )
+
+        po_df = build_supplier_purchase_orders(recommendations)
+        if not po_df.empty:
+            dl_col2.download_button(
+                label="⬇️ Download Supplier Purchase Orders (CSV)",
+                data=po_df.to_csv(index=False).encode("utf-8"),
+                file_name="stockwise_supplier_purchase_orders.csv",
+                mime="text/csv",
+                width="content",
+            )
+            with st.expander(f"Supplier Purchase Orders ({len(po_df)} line item(s))", expanded=False):
+                st.dataframe(po_df, width="stretch", hide_index=True)
 
         chart_col1, chart_col2 = st.columns(2)
         with chart_col1:
