@@ -77,6 +77,9 @@ Evaluated on `data/sample_sales.csv` (18 months: `2024-07-01` to `2025-12-31`; 6
 
 ```text
 StockWise-AI/
+├── api/
+│   ├── __init__.py
+│   └── main.py                        # FastAPI commercial REST backend (Shopify App / SaaS ready)
 ├── app.py                             # Interactive 4-tab Streamlit + Plotly dashboard
 ├── data/
 │   ├── .gitkeep
@@ -141,11 +144,12 @@ Copy-Item .env.example .env
 python -m utils.data_generator
 python -m utils.database
 
-# 5. Run automated test suite (52 unit & integration tests)
+# 5. Run automated test suite (57 unit, integration & API tests)
 pytest -v
 
-# 6. Launch interactive dashboard
+# 6. Launch interactive dashboard (or FastAPI backend)
 streamlit run app.py
+# uvicorn api.main:app --reload   # Swagger docs at http://127.0.0.1:8000/docs
 ```
 
 ---
