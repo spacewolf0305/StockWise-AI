@@ -242,3 +242,18 @@ def test_shopify_install_rejects_invalid_shop_domain() -> None:
     resp = client.get("/shopify/install?shop=evil.com", follow_redirects=False)
     assert resp.status_code == 400
     assert "Invalid shop domain" in resp.json()["detail"]
+
+
+def test_shopify_demo_forecast_cache_populates_and_serves_po_csv() -> None:
+    """Demo dashboard populates the TTL cache so subsequent PO CSV downloads are instant."""
+    from api.shopify_app import _FORECAST_CACHE
+
+    _FORECAST_CACHE.clear()
+    dash = client.get("/shopify/app?demo=true")
+    assert dash.status_code == 200
+    assert "demo" in _FORECAST_CACHE
+
+    po = client.get("/shopify/app/po.csv?demo=true")
+    assert po.status_code == 200
+    assert "text/csv" in po.headers["content-type"]
+    assert "supplier_name" in po.text

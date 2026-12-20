@@ -15,6 +15,7 @@ Interactive Swagger docs:
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 from dataclasses import asdict
@@ -46,7 +47,7 @@ from utils.shopify_merger import merge_shopify_exports
 
 load_dotenv()
 
-API_VERSION = "3.2.0"
+API_VERSION = "3.2.1"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 
@@ -186,7 +187,7 @@ def _forecast_and_recommend(
     return recs, po_df, skipped_short_skus
 
 
-@app.get("/", tags=["System"])
+@app.api_route("/", methods=["GET", "HEAD"], tags=["System"])
 def root() -> dict[str, str]:
     """Basic API discovery metadata."""
     return {
@@ -197,7 +198,7 @@ def root() -> dict[str, str]:
     }
 
 
-@app.get("/health", tags=["System"])
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["System"])
 def health_check() -> dict[str, str]:
     """Liveness probe for cloud hosts (Render, Cloud Run, Railway, etc.)."""
     return {
@@ -222,8 +223,10 @@ async def forecast_from_csv(
 ) -> dict[str, Any]:
     """Validate/clean a CSV or Excel file in memory and return forecasts + POs."""
     raw_bytes = await _read_upload_bytes(file)
-    try:
-        raw_df = load_tabular_file(BytesIO(raw_bytes), filename=file.filename or "upload.csv")
+    filename = file.filename or "upload.csv"
+
+    def _run_pipeline() -> dict[str, Any]:
+        raw_df = load_tabular_file(BytesIO(raw_bytes), filename=filename)
         cleaned_df, cleaning_report = clean_sales_data(
             raw_df,
             aggregate_order_rows=aggregate_order_rows,
@@ -235,16 +238,18 @@ async def forecast_from_csv(
             overstock_days=overstock_days,
             test_days=test_days,
         )
+        return {
+            "sales_summary": compute_sales_summary(cleaned_df),
+            "cleaning_report": asdict(cleaning_report),
+            "skipped_short_skus": skipped,
+            "recommendations": [r.to_dict() for r in recs],
+            "purchase_orders": po_df.to_dict(orient="records"),
+        }
+
+    try:
+        return await asyncio.to_thread(_run_pipeline)
     except (DataValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    return {
-        "sales_summary": compute_sales_summary(cleaned_df),
-        "cleaning_report": asdict(cleaning_report),
-        "skipped_short_skus": skipped,
-        "recommendations": [r.to_dict() for r in recs],
-        "purchase_orders": po_df.to_dict(orient="records"),
-    }
 
 
 @app.post(
@@ -266,13 +271,15 @@ async def shopify_merge_and_forecast(
     """Merge separate Shopify Orders + Products exports in memory and return forecasts + POs."""
     orders_bytes = await _read_upload_bytes(orders_file)
     products_bytes = await _read_upload_bytes(products_file)
+    orders_filename = orders_file.filename or "orders.csv"
+    products_filename = products_file.filename or "products.csv"
 
-    try:
+    def _run_pipeline() -> dict[str, Any]:
         cleaned_df, cleaning_report, merge_report = merge_shopify_exports(
             orders_source=BytesIO(orders_bytes),
             products_source=BytesIO(products_bytes),
-            orders_filename=orders_file.filename or "orders.csv",
-            products_filename=products_file.filename or "products.csv",
+            orders_filename=orders_filename,
+            products_filename=products_filename,
             exclude_cancelled=exclude_cancelled,
             default_lead_time_days=lead_time_days,
             default_moq=moq,
@@ -285,20 +292,22 @@ async def shopify_merge_and_forecast(
             overstock_days=overstock_days,
             test_days=60,
         )
+        return {
+            "merge_report": {
+                **asdict(merge_report),
+                "unmatched_order_skus": list(merge_report.unmatched_order_skus),
+            },
+            "cleaning_report": asdict(cleaning_report),
+            "sales_summary": compute_sales_summary(cleaned_df),
+            "skipped_short_skus": skipped,
+            "recommendations": [r.to_dict() for r in recs],
+            "purchase_orders": po_df.to_dict(orient="records"),
+        }
+
+    try:
+        return await asyncio.to_thread(_run_pipeline)
     except (DataValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    return {
-        "merge_report": {
-            **asdict(merge_report),
-            "unmatched_order_skus": list(merge_report.unmatched_order_skus),
-        },
-        "cleaning_report": asdict(cleaning_report),
-        "sales_summary": compute_sales_summary(cleaned_df),
-        "skipped_short_skus": skipped,
-        "recommendations": [r.to_dict() for r in recs],
-        "purchase_orders": po_df.to_dict(orient="records"),
-    }
 
 
 @app.post(
@@ -406,8 +415,10 @@ async def assistant_ask_csv(
 ) -> dict[str, Any]:
     """Answer an inventory question strictly grounded in an uploaded CSV/Excel file."""
     raw_bytes = await _read_upload_bytes(file)
-    try:
-        raw_df = load_tabular_file(BytesIO(raw_bytes), filename=file.filename or "upload.csv")
+    filename = file.filename or "upload.csv"
+
+    def _run_pipeline() -> dict[str, Any]:
+        raw_df = load_tabular_file(BytesIO(raw_bytes), filename=filename)
         cleaned_df, _ = clean_sales_data(raw_df)
         recs, _, _ = _forecast_and_recommend(
             cleaned_df,
@@ -423,15 +434,17 @@ async def assistant_ask_csv(
             recommendations=recs,
             sales_summary=summary,
         )
+        return {
+            "headline": response.headline,
+            "key_findings": list(response.key_findings),
+            "recommended_actions": list(response.recommended_actions),
+            "risks_and_limitations": list(response.risks_and_limitations),
+            "used_llm": response.used_llm,
+            "model_name": response.model_name,
+            "status_note": response.status_note,
+        }
+
+    try:
+        return await asyncio.to_thread(_run_pipeline)
     except (DataValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    return {
-        "headline": response.headline,
-        "key_findings": list(response.key_findings),
-        "recommended_actions": list(response.recommended_actions),
-        "risks_and_limitations": list(response.risks_and_limitations),
-        "used_llm": response.used_llm,
-        "model_name": response.model_name,
-        "status_note": response.status_note,
-    }

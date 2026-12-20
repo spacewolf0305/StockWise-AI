@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import html
@@ -41,6 +42,52 @@ router = APIRouter(prefix="/shopify", tags=["Shopify App"])
 SHOPIFY_SCOPES = "read_products,read_orders,read_inventory"
 MIN_FORECAST_DAYS = 60
 STATE_TTL_SECONDS = 600  # 10 minutes
+CACHE_TTL_SECONDS = 300  # 5 minutes
+MAX_CACHE_ENTRIES = 32
+
+_ForecastCacheEntry = tuple[
+    float,
+    list[InventoryRecommendation],
+    pd.DataFrame,
+    str,
+    str | None,
+]
+_FORECAST_CACHE: dict[str, _ForecastCacheEntry] = {}
+
+
+def _get_cached_forecast(
+    cache_key: str,
+) -> tuple[list[InventoryRecommendation], pd.DataFrame, str, str | None] | None:
+    """Return cached forecast entry if present and within TTL."""
+    entry = _FORECAST_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    stored_at, recs, po_df, mode_label, notice = entry
+    if (time.monotonic() - stored_at) > CACHE_TTL_SECONDS:
+        _FORECAST_CACHE.pop(cache_key, None)
+        return None
+    return recs, po_df, mode_label, notice
+
+
+def _set_cached_forecast(
+    cache_key: str,
+    recs: list[InventoryRecommendation],
+    po_df: pd.DataFrame,
+    mode_label: str,
+    notice: str | None,
+) -> None:
+    """Store forecast results with bounded size eviction."""
+    if cache_key not in _FORECAST_CACHE and len(_FORECAST_CACHE) >= MAX_CACHE_ENTRIES:
+        oldest_key = min(_FORECAST_CACHE, key=lambda k: _FORECAST_CACHE[k][0])
+        _FORECAST_CACHE.pop(oldest_key, None)
+    _FORECAST_CACHE[cache_key] = (time.monotonic(), recs, po_df, mode_label, notice)
+
+
+def _evict_shop_cache(shop_domain: str) -> None:
+    """Remove any cached forecast results belonging to a shop domain."""
+    normalized = shop_domain.strip().lower()
+    if normalized:
+        _FORECAST_CACHE.pop(f"shop:{normalized}", None)
 
 
 def _get_shopify_config() -> tuple[str, str, str, bool]:
@@ -135,48 +182,96 @@ def _load_demo_panel() -> tuple[pd.DataFrame, dict[str, Any]]:
     return cleaned_df, info
 
 
+def _compute_demo_forecast() -> tuple[list[InventoryRecommendation], pd.DataFrame]:
+    """Run demo panel build + ML forecasting synchronously (for threadpool execution)."""
+    demo_df, _ = _load_demo_panel()
+    recs, po_df, _ = _run_fast_forecast(demo_df)
+    return recs, po_df
+
+
+def _compute_live_panel_and_forecast(
+    products: list[dict[str, Any]],
+    orders: list[dict[str, Any]],
+) -> tuple[list[InventoryRecommendation], pd.DataFrame]:
+    """Build Shopify Admin panel + run ML forecasting synchronously (for threadpool execution)."""
+    panel_df, _ = build_panel_from_shopify_admin_payload(products, orders)
+    if panel_df.empty:
+        return [], pd.DataFrame()
+    recs, po_df, _ = _run_fast_forecast(panel_df)
+    return recs, po_df
+
+
 async def _load_shop_or_demo_data(
     shop: str | None,
     demo: bool,
 ) -> tuple[list[InventoryRecommendation], pd.DataFrame, str, str | None, str]:
     """Load forecasts for an installed Shopify store or built-in demo mode.
 
+    Uses a 5-minute TTL cache and asyncio.to_thread so CPU-bound ML never blocks
+    the asyncio event loop or causes health-check timeouts.
+
     Returns: (recommendations, po_df, mode_label, notice_message, active_shop)
     """
     active_shop = (shop or "").strip().lower()
-    if not demo and active_shop and is_valid_shop_domain(active_shop):
+    is_live_candidate = bool(not demo and active_shop and is_valid_shop_domain(active_shop))
+
+    if is_live_candidate:
         record = get_shop(active_shop)
         if record is not None:
+            cache_key = f"shop:{active_shop}"
+            cached = _get_cached_forecast(cache_key)
+            if cached is not None:
+                recs, po_df, mode_label, notice = cached
+                return recs, po_df, mode_label, notice, active_shop
+
             try:
                 products, orders = await fetch_shop_inventory_and_orders(
                     active_shop,
                     record["access_token"],
                     days=180,
                 )
-                panel_df, _ = build_panel_from_shopify_admin_payload(products, orders)
-                if not panel_df.empty:
-                    recs, po_df, _ = _run_fast_forecast(panel_df)
-                    if recs:
-                        return recs, po_df, "Live Store Data", None, active_shop
+                recs, po_df = await asyncio.to_thread(
+                    _compute_live_panel_and_forecast,
+                    products,
+                    orders,
+                )
+                if recs:
+                    _set_cached_forecast(cache_key, recs, po_df, "Live Store Data", None)
+                    return recs, po_df, "Live Store Data", None, active_shop
+
                 notice = (
                     f"Connected to {active_shop}, but fewer than {MIN_FORECAST_DAYS} daily order "
                     "records are available for tracked SKUs yet. Showing built-in Shopify demo "
                     "forecasts so you can preview the full workflow."
                 )
-                demo_df, _ = _load_demo_panel()
-                recs, po_df, _ = _run_fast_forecast(demo_df)
+                cached_demo = _get_cached_forecast("demo")
+                if cached_demo is not None:
+                    recs, po_df, _, _ = cached_demo
+                else:
+                    recs, po_df = await asyncio.to_thread(_compute_demo_forecast)
+                    _set_cached_forecast("demo", recs, po_df, "Shopify Demo Preview", None)
+                _set_cached_forecast(cache_key, recs, po_df, "Demo Preview (New Store)", notice)
                 return recs, po_df, "Demo Preview (New Store)", notice, active_shop
             except httpx.HTTPError as exc:
                 notice = (
                     f"Unable to sync live orders from {active_shop} ({exc.__class__.__name__}). "
                     "Showing built-in demo preview instead."
                 )
-                demo_df, _ = _load_demo_panel()
-                recs, po_df, _ = _run_fast_forecast(demo_df)
+                cached_demo = _get_cached_forecast("demo")
+                if cached_demo is not None:
+                    recs, po_df, _, _ = cached_demo
+                else:
+                    recs, po_df = await asyncio.to_thread(_compute_demo_forecast)
+                    _set_cached_forecast("demo", recs, po_df, "Shopify Demo Preview", None)
                 return recs, po_df, "Demo Preview (Sync Error)", notice, active_shop
 
-    demo_df, _ = _load_demo_panel()
-    recs, po_df, _ = _run_fast_forecast(demo_df)
+    cached_demo = _get_cached_forecast("demo")
+    if cached_demo is not None:
+        recs, po_df, _, _ = cached_demo
+    else:
+        recs, po_df = await asyncio.to_thread(_compute_demo_forecast)
+        _set_cached_forecast("demo", recs, po_df, "Shopify Demo Preview", None)
+
     notice = None
     if not active_shop:
         notice = (
@@ -562,6 +657,7 @@ async def webhook_app_uninstalled(request: Request) -> dict[str, Any]:
     """Delete shop credentials immediately when a merchant uninstalls StockWise AI."""
     _, data = await _validate_webhook(request)
     shop = str(request.headers.get("x-shopify-shop-domain") or data.get("domain") or "").strip().lower()
+    _evict_shop_cache(shop)
     deleted = delete_shop(shop) if shop else False
     return {"status": "ok", "topic": "app/uninstalled", "deleted": deleted}
 
@@ -593,6 +689,7 @@ async def webhook_shop_redact(request: Request) -> dict[str, Any]:
     """Mandatory GDPR webhook: erase all shop tokens/records on shop redaction."""
     _, data = await _validate_webhook(request)
     shop = str(request.headers.get("x-shopify-shop-domain") or data.get("shop_domain") or "").strip().lower()
+    _evict_shop_cache(shop)
     deleted = delete_shop(shop) if shop else False
     return {"status": "ok", "topic": "shop/redact", "deleted": deleted}
 

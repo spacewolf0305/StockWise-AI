@@ -112,6 +112,12 @@ def test_root_endpoint_returns_service_metadata() -> None:
     assert body["health"] == "/health"
 
 
+def test_head_probes_return_200() -> None:
+    """Cloud platform HEAD probes on / and /health return HTTP 200 (not 405)."""
+    assert client.head("/").status_code == 200
+    assert client.head("/health").status_code == 200
+
+
 def test_shopify_forecast_json_endpoint_builds_recommendations_and_po() -> None:
     """Structured Shopify Admin JSON payload forecasts demand and tracks unmatched SKUs."""
     from datetime import date, timedelta
