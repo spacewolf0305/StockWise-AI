@@ -33,7 +33,7 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 
 
 def init_shop_db(db_path: str | Path | None = None) -> Path:
-    """Create the shops table if it does not already exist."""
+    """Create the shops table if missing and auto-migrate legacy columns."""
     resolved = _resolve_db_path(db_path)
     with closing(_connect(resolved)) as conn:
         with conn:
@@ -44,10 +44,20 @@ def init_shop_db(db_path: str | Path | None = None) -> Path:
                     access_token TEXT NOT NULL,
                     scopes TEXT NOT NULL,
                     installed_at TEXT NOT NULL,
-                    billing_plan TEXT NOT NULL DEFAULT 'free'
+                    billing_plan TEXT NOT NULL DEFAULT 'free',
+                    refresh_token TEXT,
+                    expires_at REAL
                 )
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(shops)").fetchall()
+            }
+            if "refresh_token" not in existing_cols:
+                conn.execute("ALTER TABLE shops ADD COLUMN refresh_token TEXT")
+            if "expires_at" not in existing_cols:
+                conn.execute("ALTER TABLE shops ADD COLUMN expires_at REAL")
     return resolved
 
 
@@ -56,6 +66,8 @@ def upsert_shop(
     access_token: str,
     scopes: str,
     billing_plan: str = "free",
+    refresh_token: str | None = None,
+    expires_at: float | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Insert or update an installed Shopify shop using parameterized SQL."""
@@ -67,15 +79,28 @@ def upsert_shop(
         with conn:
             conn.execute(
                 """
-                INSERT INTO shops (shop_domain, access_token, scopes, installed_at, billing_plan)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO shops (
+                    shop_domain, access_token, scopes, installed_at,
+                    billing_plan, refresh_token, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(shop_domain) DO UPDATE SET
                     access_token = excluded.access_token,
                     scopes = excluded.scopes,
                     installed_at = excluded.installed_at,
-                    billing_plan = excluded.billing_plan
+                    billing_plan = excluded.billing_plan,
+                    refresh_token = excluded.refresh_token,
+                    expires_at = excluded.expires_at
                 """,
-                (normalized_domain, access_token, scopes, installed_at, billing_plan),
+                (
+                    normalized_domain,
+                    access_token,
+                    scopes,
+                    installed_at,
+                    billing_plan,
+                    refresh_token,
+                    expires_at,
+                ),
             )
 
     return {
@@ -83,6 +108,8 @@ def upsert_shop(
         "scopes": scopes,
         "installed_at": installed_at,
         "billing_plan": billing_plan,
+        "refresh_token": refresh_token,
+        "expires_at": expires_at,
     }
 
 
@@ -97,7 +124,8 @@ def get_shop(
     with closing(_connect(resolved)) as conn:
         row = conn.execute(
             """
-            SELECT shop_domain, access_token, scopes, installed_at, billing_plan
+            SELECT shop_domain, access_token, scopes, installed_at,
+                   billing_plan, refresh_token, expires_at
             FROM shops
             WHERE shop_domain = ?
             """,

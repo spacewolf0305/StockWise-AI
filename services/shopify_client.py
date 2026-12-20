@@ -201,17 +201,121 @@ def build_panel_from_shopify_admin_payload(
     return cleaned_df, meta_report
 
 
-def _extract_next_link(link_header: str | None) -> str | None:
-    """Extract Shopify REST cursor pagination URL from the Link header."""
-    if not link_header:
-        return None
-    for part in link_header.split(","):
-        if 'rel="next"' in part:
-            start = part.find("<")
-            end = part.find(">")
-            if start != -1 and end > start:
-                return part[start + 1 : end]
-    return None
+def _parse_token_response(payload: dict[str, Any], default_scopes: str = "") -> dict[str, Any]:
+    """Normalize Shopify OAuth access_token response payload."""
+    access_token = str(payload.get("access_token") or "").strip()
+    if not access_token:
+        raise RuntimeError("Shopify OAuth response did not include an access_token.")
+    refresh_raw = payload.get("refresh_token")
+    refresh_token = str(refresh_raw).strip() if refresh_raw else None
+    expires_raw = payload.get("expires_in")
+    try:
+        expires_in = float(expires_raw) if expires_raw is not None else None
+    except (TypeError, ValueError):
+        expires_in = None
+    scopes = str(payload.get("scope") or default_scopes)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_in": expires_in,
+        "scope": scopes,
+    }
+
+
+async def exchange_code_for_expiring_token(
+    shop_domain: str,
+    code: str,
+    api_key: str,
+    api_secret: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Exchange OAuth authorization code for a Shopify expiring offline token (expiring=1)."""
+    if not is_valid_shop_domain(shop_domain):
+        raise ValueError(f"Invalid Shopify shop domain: {shop_domain!r}")
+
+    endpoint = f"https://{shop_domain}/admin/oauth/access_token"
+    form_data = {
+        "client_id": api_key,
+        "client_secret": api_secret,
+        "code": code,
+        "expiring": "1",
+    }
+
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        resp = await active_client.post(endpoint, data=form_data)
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    if resp.status_code != 200:
+        raise RuntimeError(
+            f"Shopify token exchange failed (HTTP {resp.status_code})."
+        )
+    return _parse_token_response(resp.json())
+
+
+async def refresh_shop_access_token(
+    shop_domain: str,
+    refresh_token: str,
+    api_key: str,
+    api_secret: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Rotate a Shopify expiring offline access token using its refresh_token."""
+    if not is_valid_shop_domain(shop_domain):
+        raise ValueError(f"Invalid Shopify shop domain: {shop_domain!r}")
+
+    endpoint = f"https://{shop_domain}/admin/oauth/access_token"
+    form_data = {
+        "client_id": api_key,
+        "client_secret": api_secret,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }
+
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        resp = await active_client.post(endpoint, data=form_data)
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    if resp.status_code != 200:
+        raise RuntimeError(
+            f"Shopify token refresh failed (HTTP {resp.status_code})."
+        )
+    return _parse_token_response(resp.json())
+
+
+async def _post_graphql(
+    active_client: httpx.AsyncClient,
+    endpoint: str,
+    headers: dict[str, str],
+    query: str,
+    variables: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute a Shopify GraphQL Admin API call and raise clear errors."""
+    resp = await active_client.post(
+        endpoint,
+        headers=headers,
+        json={"query": query, "variables": variables},
+    )
+    if resp.status_code >= 400:
+        snippet = resp.text.strip()[:300]
+        raise RuntimeError(
+            f"Shopify GraphQL HTTP {resp.status_code}: {snippet or resp.reason_phrase}"
+        )
+    payload = resp.json()
+    top_errors = payload.get("errors") or []
+    if top_errors:
+        messages = "; ".join(
+            str(e.get("message") if isinstance(e, dict) else e) for e in top_errors
+        )
+        raise RuntimeError(f"Shopify GraphQL error: {messages}")
+    return payload.get("data") or {}
 
 
 async def fetch_shop_inventory_and_orders(
@@ -220,16 +324,59 @@ async def fetch_shop_inventory_and_orders(
     days: int = 180,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Fetch paginated products and recent orders from Shopify Admin REST API."""
+    """Fetch paginated products and recent orders via Shopify GraphQL Admin API (2026-10).
+
+    Retains zero customer PII (fetches only order timestamps, cancellation flag, SKU, and qty).
+    """
     if not is_valid_shop_domain(shop_domain):
         raise ValueError(f"Invalid Shopify shop domain: {shop_domain!r}")
 
+    endpoint = f"https://{shop_domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
     headers = {
         "X-Shopify-Access-Token": access_token,
-        "Accept": "application/json",
+        "Content-Type": "application/json",
     }
-    base = f"https://{shop_domain}/admin/api/{SHOPIFY_API_VERSION}"
-    created_min = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    created_min_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+
+    products_query = """
+    query StockWiseProducts($cursor: String) {
+      products(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          title
+          productType
+          vendor
+          variants(first: 100) {
+            nodes {
+              title
+              sku
+              price
+              inventoryQuantity
+              inventoryItem { tracked }
+            }
+          }
+        }
+      }
+    }
+    """
+
+    orders_query = """
+    query StockWiseOrders($cursor: String, $query: String!) {
+      orders(first: 100, after: $cursor, query: $query) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          createdAt
+          cancelledAt
+          lineItems(first: 100) {
+            nodes {
+              sku
+              quantity
+            }
+          }
+        }
+      }
+    }
+    """
 
     products: list[dict[str, Any]] = []
     orders: list[dict[str, Any]] = []
@@ -237,27 +384,73 @@ async def fetch_shop_inventory_and_orders(
     owns_client = client is None
     active_client = client or httpx.AsyncClient(timeout=20.0)
     try:
-        next_url: str | None = f"{base}/products.json?limit=250"
-        pages = 0
-        while next_url and pages < 10:
-            resp = await active_client.get(next_url, headers=headers)
-            resp.raise_for_status()
-            products.extend(resp.json().get("products") or [])
-            next_url = _extract_next_link(resp.headers.get("link"))
-            pages += 1
+        cursor: str | None = None
+        for _ in range(10):
+            data = await _post_graphql(
+                active_client,
+                endpoint,
+                headers,
+                products_query,
+                {"cursor": cursor},
+            )
+            conn = data.get("products") or {}
+            for node in conn.get("nodes") or []:
+                variants_out: list[dict[str, Any]] = []
+                for v in ((node.get("variants") or {}).get("nodes") or []):
+                    tracked = bool((v.get("inventoryItem") or {}).get("tracked"))
+                    variants_out.append(
+                        {
+                            "title": v.get("title"),
+                            "sku": v.get("sku"),
+                            "price": v.get("price"),
+                            "inventory_quantity": v.get("inventoryQuantity"),
+                            "inventory_management": "shopify" if tracked else None,
+                        }
+                    )
+                products.append(
+                    {
+                        "title": node.get("title"),
+                        "product_type": node.get("productType"),
+                        "vendor": node.get("vendor"),
+                        "variants": variants_out,
+                    }
+                )
+            page_info = conn.get("pageInfo") or {}
+            if not page_info.get("hasNextPage"):
+                break
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                break
 
-        next_url = (
-            f"{base}/orders.json?status=any&limit=250"
-            f"&created_at_min={created_min}"
-            "&fields=id,created_at,cancelled_at,line_items"
-        )
-        pages = 0
-        while next_url and pages < 20:
-            resp = await active_client.get(next_url, headers=headers)
-            resp.raise_for_status()
-            orders.extend(resp.json().get("orders") or [])
-            next_url = _extract_next_link(resp.headers.get("link"))
-            pages += 1
+        cursor = None
+        order_filter = f"created_at:>='{created_min_date}'"
+        for _ in range(20):
+            data = await _post_graphql(
+                active_client,
+                endpoint,
+                headers,
+                orders_query,
+                {"cursor": cursor, "query": order_filter},
+            )
+            conn = data.get("orders") or {}
+            for node in conn.get("nodes") or []:
+                line_items = ((node.get("lineItems") or {}).get("nodes") or [])
+                orders.append(
+                    {
+                        "created_at": node.get("createdAt"),
+                        "cancelled_at": node.get("cancelledAt"),
+                        "line_items": [
+                            {"sku": li.get("sku"), "quantity": li.get("quantity")}
+                            for li in line_items
+                        ],
+                    }
+                )
+            page_info = conn.get("pageInfo") or {}
+            if not page_info.get("hasNextPage"):
+                break
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                break
     finally:
         if owns_client:
             await active_client.aclose()

@@ -30,8 +30,10 @@ from services.inventory_engine import (
 from services.shopify_client import (
     build_panel_from_shopify_admin_payload,
     create_pro_subscription,
+    exchange_code_for_expiring_token,
     fetch_shop_inventory_and_orders,
     is_valid_shop_domain,
+    refresh_shop_access_token,
     verify_oauth_hmac,
     verify_webhook_hmac,
 )
@@ -203,6 +205,43 @@ def _compute_live_panel_and_forecast(
     return recs, po_df
 
 
+async def _get_valid_access_token(shop_domain: str) -> str | None:
+    """Return a valid offline access token, proactively rotating expiring tokens."""
+    record = get_shop(shop_domain)
+    if record is None:
+        return None
+
+    access_token = str(record.get("access_token") or "")
+    refresh_token = record.get("refresh_token")
+    expires_at = record.get("expires_at")
+
+    if refresh_token and expires_at is not None and time.time() >= float(expires_at) - 120:
+        api_key, api_secret, _, _ = _get_shopify_config()
+        if api_key and api_secret:
+            refreshed = await refresh_shop_access_token(
+                shop_domain=shop_domain,
+                refresh_token=str(refresh_token),
+                api_key=api_key,
+                api_secret=api_secret,
+            )
+            new_expires_at = (
+                time.time() + float(refreshed["expires_in"])
+                if refreshed.get("expires_in") is not None
+                else None
+            )
+            upsert_shop(
+                shop_domain=shop_domain,
+                access_token=refreshed["access_token"],
+                scopes=refreshed.get("scope") or record.get("scopes") or SHOPIFY_SCOPES,
+                billing_plan=record.get("billing_plan") or "free",
+                refresh_token=refreshed.get("refresh_token") or str(refresh_token),
+                expires_at=new_expires_at,
+            )
+            return str(refreshed["access_token"])
+
+    return access_token
+
+
 async def _load_shop_or_demo_data(
     shop: str | None,
     demo: bool,
@@ -227,9 +266,10 @@ async def _load_shop_or_demo_data(
                 return recs, po_df, mode_label, notice, active_shop
 
             try:
+                access_token = await _get_valid_access_token(active_shop)
                 products, orders = await fetch_shop_inventory_and_orders(
                     active_shop,
-                    record["access_token"],
+                    access_token or "",
                     days=180,
                 )
                 recs, po_df = await asyncio.to_thread(
@@ -254,9 +294,10 @@ async def _load_shop_or_demo_data(
                     _set_cached_forecast("demo", recs, po_df, "Shopify Demo Preview", None)
                 _set_cached_forecast(cache_key, recs, po_df, "Demo Preview (New Store)", notice)
                 return recs, po_df, "Demo Preview (New Store)", notice, active_shop
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                logger.warning("Shopify live sync failed for %s: %s", active_shop, exc)
                 notice = (
-                    f"Unable to sync live orders from {active_shop} ({exc.__class__.__name__}). "
+                    f"Unable to sync live orders from {active_shop} ({exc}). "
                     "Showing built-in demo preview instead."
                 )
                 cached_demo = _get_cached_forecast("demo")
@@ -563,25 +604,31 @@ async def shopify_callback(request: Request) -> RedirectResponse:
     if not verify_oauth_hmac(params, api_secret):
         raise HTTPException(status_code=401, detail="Invalid Shopify OAuth HMAC signature.")
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        token_resp = await client.post(
-            f"https://{shop}/admin/oauth/access_token",
-            json={
-                "client_id": api_key,
-                "client_secret": api_secret,
-                "code": code,
-            },
+    try:
+        token_data = await exchange_code_for_expiring_token(
+            shop_domain=shop,
+            code=code,
+            api_key=api_key,
+            api_secret=api_secret,
         )
-    if token_resp.status_code != 200:
-        raise HTTPException(status_code=502, detail="Failed to exchange Shopify OAuth token.")
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        logger.warning("Shopify token exchange failed for %s: %s", shop, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    token_data = token_resp.json()
-    access_token = str(token_data.get("access_token") or "").strip()
-    scopes = str(token_data.get("scope") or SHOPIFY_SCOPES)
-    if not access_token:
-        raise HTTPException(status_code=502, detail="Shopify did not return an access token.")
-
-    upsert_shop(shop_domain=shop, access_token=access_token, scopes=scopes, billing_plan="free")
+    expires_at = (
+        time.time() + float(token_data["expires_in"])
+        if token_data.get("expires_in") is not None
+        else None
+    )
+    upsert_shop(
+        shop_domain=shop,
+        access_token=token_data["access_token"],
+        scopes=token_data.get("scope") or SHOPIFY_SCOPES,
+        billing_plan="free",
+        refresh_token=token_data.get("refresh_token"),
+        expires_at=expires_at,
+    )
+    _evict_shop_cache(shop)
     return RedirectResponse(url=f"/shopify/app?shop={shop}", status_code=302)
 
 
@@ -642,9 +689,10 @@ async def shopify_billing_upgrade(payload: BillingUpgradeRequest) -> dict[str, s
 
     _, _, app_url, test_mode = _get_shopify_config()
     try:
+        access_token = await _get_valid_access_token(clean_shop)
         confirmation_url = await create_pro_subscription(
             shop_domain=clean_shop,
-            access_token=record["access_token"],
+            access_token=access_token or "",
             return_url=f"{app_url}/shopify/app?shop={clean_shop}",
             test_mode=test_mode,
         )

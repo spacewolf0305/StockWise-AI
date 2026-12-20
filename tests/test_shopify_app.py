@@ -329,3 +329,200 @@ def test_create_pro_subscription_success_and_graphql_errors() -> None:
                 )
 
     asyncio.run(_run())
+
+
+def test_exchange_and_refresh_expiring_offline_tokens() -> None:
+    """OAuth exchange sends expiring=1 and refresh rotates the refresh_token."""
+    import asyncio
+    from urllib.parse import parse_qs
+
+    import httpx
+
+    from services.shopify_client import (
+        exchange_code_for_expiring_token,
+        refresh_shop_access_token,
+    )
+
+    seen_bodies: list[dict[str, list[str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(parse_qs(request.content.decode("utf-8")))
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "shpat_exp_1",
+                    "refresh_token": "shprt_rot_1",
+                    "expires_in": 3600,
+                    "scope": "read_products,read_orders,read_inventory",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "shpat_exp_2",
+                "refresh_token": "shprt_rot_2",
+                "expires_in": 3600,
+                "scope": "read_products,read_orders,read_inventory",
+            },
+        )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            exchanged = await exchange_code_for_expiring_token(
+                "brightline-practice.myshopify.com",
+                "oauth_code_1",
+                "client_id_1",
+                "client_secret_1",
+                client=mock_client,
+            )
+            assert exchanged["access_token"] == "shpat_exp_1"
+            assert exchanged["refresh_token"] == "shprt_rot_1"
+            assert exchanged["expires_in"] == 3600.0
+            assert seen_bodies[0]["expiring"] == ["1"]
+
+            refreshed = await refresh_shop_access_token(
+                "brightline-practice.myshopify.com",
+                exchanged["refresh_token"],
+                "client_id_1",
+                "client_secret_1",
+                client=mock_client,
+            )
+            assert refreshed["access_token"] == "shpat_exp_2"
+            assert refreshed["refresh_token"] == "shprt_rot_2"
+            assert seen_bodies[1]["grant_type"] == ["refresh_token"]
+            assert seen_bodies[1]["refresh_token"] == ["shprt_rot_1"]
+
+    asyncio.run(_run())
+
+
+def test_shop_store_migrates_legacy_table_and_stores_refresh_token(tmp_path: Path) -> None:
+    """Legacy 5-column shops table auto-migrates to persist refresh_token and expires_at."""
+    import sqlite3
+    from contextlib import closing
+
+    db_file = tmp_path / "legacy_shops.db"
+    with closing(sqlite3.connect(str(db_file))) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE shops (
+                    shop_domain TEXT PRIMARY KEY,
+                    access_token TEXT NOT NULL,
+                    scopes TEXT NOT NULL,
+                    installed_at TEXT NOT NULL,
+                    billing_plan TEXT NOT NULL DEFAULT 'free'
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO shops VALUES (?, ?, ?, ?, ?)",
+                ("old-shop.myshopify.com", "shpat_old", "read_products", "2026-01-01T00:00:00+00:00", "free"),
+            )
+
+    upsert_shop(
+        "old-shop.myshopify.com",
+        "shpat_new",
+        "read_products,read_orders",
+        refresh_token="shprt_new",
+        expires_at=1800000000.0,
+        db_path=db_file,
+    )
+    record = get_shop("old-shop.myshopify.com", db_path=db_file)
+    assert record is not None
+    assert record["access_token"] == "shpat_new"
+    assert record["refresh_token"] == "shprt_new"
+    assert record["expires_at"] == 1800000000.0
+
+
+def test_fetch_shop_inventory_and_orders_graphql() -> None:
+    """GraphQL Admin API sync normalizes products and orders cleanly into daily SKU panel."""
+    import asyncio
+
+    import httpx
+
+    from services.shopify_client import fetch_shop_inventory_and_orders
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/admin/api/2026-10/graphql.json")
+        body = json.loads(request.content.decode("utf-8"))
+        if "StockWiseProducts" in body["query"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "products": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "title": "Merino Beanie",
+                                    "productType": "Accessories",
+                                    "vendor": "Alpine",
+                                    "variants": {
+                                        "nodes": [
+                                            {
+                                                "title": "Navy",
+                                                "sku": "BEANIE-NVY",
+                                                "price": "28.00",
+                                                "inventoryQuantity": 40,
+                                                "inventoryItem": {"tracked": True},
+                                            },
+                                            {
+                                                "title": "E-Book",
+                                                "sku": "CARE-PDF",
+                                                "price": "5.00",
+                                                "inventoryQuantity": 0,
+                                                "inventoryItem": {"tracked": False},
+                                            },
+                                        ]
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "orders": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "createdAt": "2026-10-01T10:00:00Z",
+                                "cancelledAt": None,
+                                "lineItems": {"nodes": [{"sku": "BEANIE-NVY", "quantity": 3}]},
+                            },
+                            {
+                                "createdAt": "2026-10-02T10:00:00Z",
+                                "cancelledAt": "2026-10-02T11:00:00Z",
+                                "lineItems": {"nodes": [{"sku": "BEANIE-NVY", "quantity": 7}]},
+                            },
+                            {
+                                "createdAt": "2026-10-03T10:00:00Z",
+                                "cancelledAt": None,
+                                "lineItems": {"nodes": [{"sku": "BEANIE-NVY", "quantity": 5}]},
+                            },
+                        ],
+                    }
+                }
+            },
+        )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            products, orders = await fetch_shop_inventory_and_orders(
+                "brightline-practice.myshopify.com",
+                "shpat_exp_test",
+                days=180,
+                client=mock_client,
+            )
+        panel_df, report = build_panel_from_shopify_admin_payload(products, orders)
+        assert report["tracked_skus"] == 1
+        assert report["untracked_skus_skipped"] == 1
+        assert report["cancelled_orders_excluded"] == 1
+        assert len(panel_df) == 3
+        assert int(panel_df["units_sold"].sum()) == 8
+
+    asyncio.run(_run())
