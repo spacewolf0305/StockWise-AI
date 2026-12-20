@@ -19,9 +19,10 @@ import httpx
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from models.baseline_forecaster import train_and_evaluate_baselines
+from services.genai_assistant import StockWiseAssistant
 from services.inventory_engine import (
     InventoryRecommendation,
     build_inventory_report,
@@ -31,13 +32,14 @@ from services.shopify_client import (
     build_panel_from_shopify_admin_payload,
     create_pro_subscription,
     exchange_code_for_expiring_token,
+    fetch_active_subscription_plan,
     fetch_shop_inventory_and_orders,
     is_valid_shop_domain,
     refresh_shop_access_token,
     verify_oauth_hmac,
     verify_webhook_hmac,
 )
-from utils.shop_store import delete_shop, get_shop, upsert_shop
+from utils.shop_store import delete_shop, get_shop, update_shop_billing_plan, upsert_shop
 from utils.shopify_merger import build_demo_shopify_exports, merge_shopify_exports
 
 router = APIRouter(prefix="/shopify", tags=["Shopify App"])
@@ -329,12 +331,20 @@ async def _load_shop_or_demo_data(
     return recs, po_df, "Shopify Demo Preview", notice, active_shop
 
 
+def _build_shopify_csp_header(shop_domain: str) -> str:
+    """Return Shopify-required frame-ancestors CSP header for embedded apps."""
+    if shop_domain and is_valid_shop_domain(shop_domain):
+        return f"frame-ancestors https://{shop_domain} https://admin.shopify.com;"
+    return "frame-ancestors 'self' https://admin.shopify.com;"
+
+
 def _render_dashboard_html(
     recs: list[InventoryRecommendation],
     mode_label: str,
     notice: str | None,
     active_shop: str,
     is_installed: bool,
+    billing_plan: str = "free",
 ) -> str:
     """Render a clean, modern dark-theme merchant dashboard HTML page."""
     critical = sum(1 for r in recs if r.risk_level == "CRITICAL")
@@ -352,12 +362,14 @@ def _render_dashboard_html(
     for r in recs:
         color = risk_colors.get(r.risk_level, "#94a3b8")
         dos = f"{r.days_of_supply:.1f}d" if r.days_of_supply is not None else "∞"
+        search_key = html.escape(f"{r.product_id} {r.product_name}".lower())
+        risk_attr = html.escape(r.risk_level)
         rows_html.append(
-            "<tr>"
+            f"<tr data-risk='{risk_attr}' data-search='{search_key}'>"
             f"<td><strong>{html.escape(str(r.product_id))}</strong><br>"
             f"<span class='muted'>{html.escape(str(r.product_name))}</span></td>"
             f"<td><span class='badge' style='border-color:{color};color:{color};'>"
-            f"{html.escape(r.risk_level)}</span></td>"
+            f"{risk_attr}</span></td>"
             f"<td class='num'>{int(r.current_stock):,}</td>"
             f"<td class='num'>{r.forecast_7d_units:.1f}</td>"
             f"<td class='num'>{r.forecast_30d_units:.1f}</td>"
@@ -372,13 +384,20 @@ def _render_dashboard_html(
     notice_html = (
         f"<div class='notice'>{html.escape(notice)}</div>" if notice else ""
     )
-    upgrade_btn = (
-        "<button class='btn btn-primary' onclick='upgradePro()'>"
-        "Upgrade to Pro ($19/mo · 14-day free trial)</button>"
-        if is_installed
-        else "<a class='btn btn-primary' href='/shopify/app?demo=true'>Refresh Demo</a>"
-    )
+    if is_installed and billing_plan == "pro":
+        plan_pill = "<span class='pill pill-pro'>Pro Plan Active</span>"
+        upgrade_btn = "<span class='btn btn-active'>Pro Active ($19/mo)</span>"
+    elif is_installed:
+        plan_pill = "<span class='pill'>Free Plan · Up to 15 SKUs</span>"
+        upgrade_btn = (
+            "<button class='btn btn-primary' onclick='upgradePro()'>"
+            "Upgrade to Pro ($19/mo · 14-day free trial)</button>"
+        )
+    else:
+        plan_pill = ""
+        upgrade_btn = "<a class='btn btn-primary' href='/shopify/app?demo=true'>Refresh Demo</a>"
     shop_js = json.dumps(active_shop)
+    demo_js = "false" if is_installed else "true"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -396,6 +415,7 @@ def _render_dashboard_html(
     --muted: #94a3b8;
     --accent: #38bdf8;
     --accent-2: #6366f1;
+    --ok: #22c55e;
   }}
   * {{ box-sizing: border-box; }}
   body {{
@@ -408,13 +428,17 @@ def _render_dashboard_html(
     gap: 16px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
   }}
   h1 {{ margin: 0; font-size: 1.55rem; letter-spacing: -0.02em; }}
+  h2 {{ margin: 0 0 8px 0; font-size: 1.08rem; }}
   .subtitle {{ color: var(--muted); font-size: 0.9rem; margin-top: 4px; }}
   .pill {{
     display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem;
     background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: var(--accent);
     margin-left: 8px; vertical-align: middle;
   }}
-  .actions {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+  .pill-pro {{
+    background: rgba(34,197,94,0.12); border-color: rgba(34,197,94,0.45); color: var(--ok);
+  }}
+  .actions {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
   .btn {{
     display: inline-flex; align-items: center; padding: 9px 15px; border-radius: 8px;
     font-weight: 600; font-size: 0.88rem; text-decoration: none; cursor: pointer;
@@ -424,22 +448,34 @@ def _render_dashboard_html(
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
     border: none; color: #fff;
   }}
+  .btn-active {{
+    background: rgba(34,197,94,0.12); border-color: rgba(34,197,94,0.45); color: var(--ok);
+    cursor: default;
+  }}
   .notice {{
     background: rgba(250, 173, 20, 0.10); border: 1px solid rgba(250, 173, 20, 0.35);
     color: #fde68a; padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; font-size: 0.9rem;
   }}
   .kpis {{
     display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 14px; margin-bottom: 22px;
+    gap: 14px; margin-bottom: 20px;
   }}
   .card {{
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
   }}
   .card-label {{ color: var(--muted); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; }}
   .card-val {{ font-size: 1.75rem; font-weight: 700; margin-top: 6px; }}
+  .toolbar {{
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px;
+  }}
+  .input, .select {{
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    padding: 9px 12px; border-radius: 8px; font-size: 0.88rem;
+  }}
+  .input {{ flex: 1 1 240px; }}
   .table-wrap {{
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    overflow-x: auto;
+    overflow-x: auto; margin-bottom: 22px;
   }}
   table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
   th, td {{ padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }}
@@ -451,6 +487,18 @@ def _render_dashboard_html(
     display: inline-block; padding: 2px 8px; border-radius: 999px;
     border: 1px solid; font-size: 0.74rem; font-weight: 700;
   }}
+  .chips {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 12px 0; }}
+  .chip {{
+    background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.28);
+    color: var(--accent); padding: 5px 10px; border-radius: 999px;
+    font-size: 0.8rem; cursor: pointer;
+  }}
+  .ask-row {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+  .ai-output {{
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+    font-size: 0.9rem; display: none;
+  }}
+  .ai-output ul {{ margin: 6px 0 10px 0; padding-left: 20px; }}
   footer {{
     margin-top: 22px; color: var(--muted); font-size: 0.82rem;
     display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
@@ -462,7 +510,7 @@ def _render_dashboard_html(
 <div class="wrap">
   <header>
     <div>
-      <h1>StockWise AI <span class="pill">{html.escape(mode_label)}</span></h1>
+      <h1>StockWise AI <span class="pill">{html.escape(mode_label)}</span>{plan_pill}</h1>
       <div class="subtitle">Honest 7-day &amp; 30-day ML demand forecasts · Privacy-first · Zero customer PII stored</div>
     </div>
     <div class="actions">
@@ -493,8 +541,20 @@ def _render_dashboard_html(
     </div>
   </section>
 
+  <section class="toolbar">
+    <input id="sku-search" class="input" type="search" placeholder="Search by SKU or product name..." oninput="filterRows()" />
+    <select id="risk-filter" class="select" onchange="filterRows()">
+      <option value="ALL">All Risk Tiers</option>
+      <option value="CRITICAL">CRITICAL</option>
+      <option value="HIGH">HIGH</option>
+      <option value="OVERSTOCK">OVERSTOCK</option>
+      <option value="HEALTHY">HEALTHY</option>
+    </select>
+    <span id="visible-count" class="muted">{len(recs)} shown</span>
+  </section>
+
   <section class="table-wrap">
-    <table>
+    <table id="sku-table">
       <thead>
         <tr>
           <th>SKU / Product</th>
@@ -513,12 +573,87 @@ def _render_dashboard_html(
     </table>
   </section>
 
+  <section class="card">
+    <h2>AI Inventory Advisor</h2>
+    <div class="muted">Ask a question grounded strictly in your current forecasts and stock levels (never invents figures).</div>
+    <div class="chips">
+      <button type="button" class="chip" onclick="quickAsk('Which SKUs risk stockout first?')">Which SKUs risk stockout first?</button>
+      <button type="button" class="chip" onclick="quickAsk('Summarize my top reorder priorities')">Summarize my top reorder priorities</button>
+      <button type="button" class="chip" onclick="quickAsk('Which products are overstocked?')">Which products are overstocked?</button>
+    </div>
+    <form class="ask-row" onsubmit="askAdvisor(event)">
+      <input id="ai-question" class="input" type="text" maxlength="400" placeholder="e.g., How many units should I reorder this week?" required />
+      <button id="ai-submit" class="btn btn-primary" type="submit">Ask Advisor</button>
+    </form>
+    <div id="ai-output" class="ai-output"></div>
+  </section>
+
   <footer>
     <div>Forecasts are evaluated on a chronological holdout window (not guaranteed). Read-only access to products, inventory &amp; order quantities.</div>
     <div><a href="/shopify/privacy">Privacy Policy</a> · <a href="/shopify/support">Support</a> · <a href="/docs">API Docs</a></div>
   </footer>
 </div>
 <script>
+function filterRows() {{
+  const q = (document.getElementById('sku-search').value || '').trim().toLowerCase();
+  const risk = document.getElementById('risk-filter').value;
+  const rows = document.querySelectorAll('#sku-table tbody tr');
+  let shown = 0;
+  rows.forEach((tr) => {{
+    const matchRisk = risk === 'ALL' || tr.dataset.risk === risk;
+    const matchText = !q || (tr.dataset.search || '').includes(q);
+    const ok = matchRisk && matchText;
+    tr.style.display = ok ? '' : 'none';
+    if (ok) shown += 1;
+  }});
+  document.getElementById('visible-count').textContent = shown + ' shown';
+}}
+
+function quickAsk(text) {{
+  document.getElementById('ai-question').value = text;
+  askAdvisor(new Event('submit'));
+}}
+
+function escapeHtml(str) {{
+  return String(str).replace(/[&<>"']/g, (c) => ({{
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }}[c]));
+}}
+
+async function askAdvisor(ev) {{
+  if (ev && ev.preventDefault) ev.preventDefault();
+  const qEl = document.getElementById('ai-question');
+  const out = document.getElementById('ai-output');
+  const btn = document.getElementById('ai-submit');
+  const question = (qEl.value || '').trim();
+  if (question.length < 3) return;
+  btn.disabled = true;
+  out.style.display = 'block';
+  out.innerHTML = '<div class="muted">Analyzing your forecast table...</div>';
+  try {{
+    const res = await fetch('/shopify/app/ask', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ shop: {shop_js} || null, demo: {demo_js}, question }})
+    }});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Advisor request failed');
+    const findings = (data.key_findings || []).map((x) => '<li>' + escapeHtml(x) + '</li>').join('');
+    const actions = (data.recommended_actions || []).map((x) => '<li>' + escapeHtml(x) + '</li>').join('');
+    const risks = (data.risks_and_limitations || []).map((x) => '<li>' + escapeHtml(x) + '</li>').join('');
+    out.innerHTML =
+      '<div><strong>' + escapeHtml(data.headline || '') + '</strong></div>' +
+      (findings ? '<div class="muted" style="margin-top:8px;">Key Findings</div><ul>' + findings + '</ul>' : '') +
+      (actions ? '<div class="muted">Recommended Actions</div><ul>' + actions + '</ul>' : '') +
+      (risks ? '<div class="muted">Risks &amp; Limitations</div><ul>' + risks + '</ul>' : '') +
+      '<div class="muted">' + escapeHtml(data.status_note || '') + '</div>';
+  }} catch (err) {{
+    out.innerHTML = '<div class="notice">' + escapeHtml(err.message || 'Unable to answer right now.') + '</div>';
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+
 async function upgradePro() {{
   const statusEl = document.getElementById('billing-status');
   if (statusEl) {{
@@ -639,20 +774,81 @@ async def shopify_app_dashboard(
 ) -> HTMLResponse:
     """Render embedded-friendly Shopify merchant demand forecasting dashboard."""
     recs, _, mode_label, notice, active_shop = await _load_shop_or_demo_data(shop=shop, demo=demo)
-    is_installed = bool(
-        not demo
-        and active_shop
-        and is_valid_shop_domain(active_shop)
-        and get_shop(active_shop) is not None
+    shop_record = (
+        get_shop(active_shop)
+        if not demo and active_shop and is_valid_shop_domain(active_shop)
+        else None
     )
+    is_installed = shop_record is not None
+    billing_plan = str((shop_record or {}).get("billing_plan") or "free")
+
+    if is_installed:
+        try:
+            access_token = await _get_valid_access_token(active_shop)
+            if access_token:
+                sub_info = await fetch_active_subscription_plan(active_shop, access_token)
+                billing_plan = str(sub_info.get("plan") or "free")
+                if billing_plan != str((shop_record or {}).get("billing_plan") or "free"):
+                    update_shop_billing_plan(active_shop, billing_plan)
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            logger.warning("Unable to check Shopify subscription for %s: %s", active_shop, exc)
+
     html_body = _render_dashboard_html(
         recs=recs,
         mode_label=mode_label,
         notice=notice,
         active_shop=active_shop,
         is_installed=is_installed,
+        billing_plan=billing_plan,
     )
-    return HTMLResponse(content=html_body, status_code=200)
+    return HTMLResponse(
+        content=html_body,
+        status_code=200,
+        headers={"Content-Security-Policy": _build_shopify_csp_header(active_shop)},
+    )
+
+
+class ShopifyAskRequest(BaseModel):
+    """Request body for the embedded AI Inventory Advisor Q&A endpoint."""
+
+    shop: str | None = None
+    demo: bool = False
+    question: str = Field(..., min_length=3, max_length=1000)
+
+
+@router.post("/app/ask")
+async def shopify_app_ask(payload: ShopifyAskRequest) -> dict[str, Any]:
+    """Answer an inventory question strictly grounded in the store's current forecasts."""
+    recs, _, _, _, _ = await _load_shop_or_demo_data(shop=payload.shop, demo=payload.demo)
+    summary = {
+        "num_products": len(recs),
+        "critical_count": sum(1 for r in recs if r.risk_level == "CRITICAL"),
+        "overstock_count": sum(1 for r in recs if r.risk_level == "OVERSTOCK"),
+        "total_forecast_30d_units": round(sum(r.forecast_30d_units for r in recs), 1),
+        "total_suggested_reorder_units": sum(int(r.suggested_reorder_qty) for r in recs),
+    }
+
+    def _run_assistant() -> dict[str, Any]:
+        assistant = StockWiseAssistant()
+        response = assistant.answer_inventory_question(
+            question=payload.question,
+            recommendations=recs,
+            sales_summary=summary,
+        )
+        return {
+            "headline": response.headline,
+            "key_findings": list(response.key_findings),
+            "recommended_actions": list(response.recommended_actions),
+            "risks_and_limitations": list(response.risks_and_limitations),
+            "used_llm": response.used_llm,
+            "model_name": response.model_name,
+            "status_note": response.status_note,
+        }
+
+    try:
+        return await asyncio.to_thread(_run_assistant)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/app/po.csv")

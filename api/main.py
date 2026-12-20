@@ -44,10 +44,11 @@ from utils.data_loader import (
     load_tabular_file,
 )
 from utils.shopify_merger import merge_shopify_exports
+from utils.shop_store import get_storage_backend
 
 load_dotenv()
 
-API_VERSION = "3.3.0"
+API_VERSION = "3.4.0"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 
@@ -205,6 +206,7 @@ def health_check() -> dict[str, str]:
         "status": "ok",
         "service": "stockwise-ai-api",
         "version": API_VERSION,
+        "shop_storage": get_storage_backend(),
     }
 
 

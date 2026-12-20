@@ -107,7 +107,7 @@ StockWise-AI/
 │   ├── data_loader.py                 # Defensive CSV/Excel ingestion, column mapper, cleaning audit
 │   ├── database.py                    # Parameterized auto-migrating SQLite persistence layer
 │   ├── feature_engineering.py         # 14 leakage-free time-series features + chronological split
-│   ├── shop_store.py                  # Parameterized SQLite token store for installed Shopify shops
+│   ├── shop_store.py                  # Dual PostgreSQL/SQLite Fernet-encrypted token store
 │   └── shopify_merger.py              # 1-click Shopify Orders + Products CSV merger
 ├── tests/
 │   ├── __init__.py
@@ -123,6 +123,7 @@ StockWise-AI/
 ├── requirements.txt
 ├── requirements-api.txt               # Lean API runtime deps (512 MB free-tier friendly)
 ├── render.yaml                        # 1-click Render Blueprint free web service config
+├── shopify.app.toml                   # Declarative Shopify App scopes & GDPR webhook manifest
 ├── Dockerfile.api                     # Non-root container image for Cloud Run / Railway / Fly.io
 ├── .dockerignore
 ├── .env.example
@@ -151,7 +152,7 @@ Copy-Item .env.example .env
 python -m utils.data_generator
 python -m utils.database
 
-# 5. Run automated test suite (79 unit, integration, API & Shopify App tests)
+# 5. Run automated test suite (85 unit, integration, API & Shopify App tests)
 pytest -v
 
 # 6. Launch interactive dashboard (or FastAPI backend)

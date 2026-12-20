@@ -1,0 +1,37 @@
+# Declarative Shopify App configuration for StockWise AI
+# Link your Client ID locally with: shopify app config link
+# Deploy scopes & compliance webhooks with: shopify app deploy
+
+name = "StockWise AI"
+application_url = "https://stockwise-ai-api.onrender.com/shopify/app"
+embedded = true
+
+[build]
+automatically_update_urls_on_dev = false
+
+[access_scopes]
+scopes = "read_products,read_orders,read_inventory"
+
+[auth]
+redirect_urls = [
+  "https://stockwise-ai-api.onrender.com/shopify/callback"
+]
+
+[webhooks]
+api_version = "2026-10"
+
+  [[webhooks.subscriptions]]
+  topics = [ "app/uninstalled" ]
+  uri = "https://stockwise-ai-api.onrender.com/shopify/webhooks/app-uninstalled"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = [ "customers/data_request" ]
+  uri = "https://stockwise-ai-api.onrender.com/shopify/webhooks/customers-data-request"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = [ "customers/redact" ]
+  uri = "https://stockwise-ai-api.onrender.com/shopify/webhooks/customers-redact"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = [ "shop/redact" ]
+  uri = "https://stockwise-ai-api.onrender.com/shopify/webhooks/shop-redact"

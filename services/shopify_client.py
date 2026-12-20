@@ -549,3 +549,61 @@ async def create_pro_subscription(
     if not confirmation_url:
         raise RuntimeError("Shopify billing API did not return a confirmationUrl.")
     return str(confirmation_url)
+
+
+async def fetch_active_subscription_plan(
+    shop_domain: str,
+    access_token: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Query Shopify GraphQL Admin API for active recurring app subscriptions."""
+    if not is_valid_shop_domain(shop_domain):
+        raise ValueError(f"Invalid Shopify shop domain: {shop_domain!r}")
+
+    endpoint = f"https://{shop_domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
+    headers = {
+        "X-Shopify-Access-Token": access_token,
+        "Content-Type": "application/json",
+    }
+    query = """
+    query StockWiseActiveSubscriptions {
+      currentAppInstallation {
+        activeSubscriptions {
+          id
+          name
+          status
+          test
+          trialDays
+          currentPeriodEnd
+        }
+      }
+    }
+    """
+
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        data = await _post_graphql(active_client, endpoint, headers, query, {})
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    installation = data.get("currentAppInstallation") or {}
+    subscriptions = installation.get("activeSubscriptions") or []
+    for sub in subscriptions:
+        if str(sub.get("status") or "").upper() == "ACTIVE":
+            return {
+                "plan": "pro",
+                "subscription_name": sub.get("name"),
+                "status": "ACTIVE",
+                "test": bool(sub.get("test")),
+                "trial_days": int(sub.get("trialDays") or 0),
+            }
+
+    return {
+        "plan": "free",
+        "subscription_name": None,
+        "status": None,
+        "test": False,
+        "trial_days": 0,
+    }

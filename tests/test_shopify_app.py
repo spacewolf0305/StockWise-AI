@@ -526,3 +526,219 @@ def test_fetch_shop_inventory_and_orders_graphql() -> None:
         assert int(panel_df["units_sold"].sum()) == 8
 
     asyncio.run(_run())
+
+
+def test_shop_store_encrypts_tokens_at_rest_and_decrypts_on_read(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Fernet encryption stores enc:v1: ciphertext in SQLite while get_shop returns plaintext."""
+    import sqlite3
+    from contextlib import closing
+    from cryptography.fernet import Fernet
+
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    monkeypatch.setenv("SHOPIFY_TOKEN_ENCRYPTION_KEY", fernet_key)
+    db_file = tmp_path / "encrypted_shops.db"
+
+    upsert_shop(
+        "secure-shop.myshopify.com",
+        "shpat_secret_123",
+        "read_products,read_orders",
+        refresh_token="shprt_secret_456",
+        expires_at=1800000000.0,
+        db_path=db_file,
+    )
+
+    with closing(sqlite3.connect(str(db_file))) as conn:
+        raw_access, raw_refresh = conn.execute(
+            "SELECT access_token, refresh_token FROM shops WHERE shop_domain = ?",
+            ("secure-shop.myshopify.com",),
+        ).fetchone()
+    assert raw_access.startswith("enc:v1:")
+    assert "shpat_secret_123" not in raw_access
+    assert raw_refresh.startswith("enc:v1:")
+    assert "shprt_secret_456" not in raw_refresh
+
+    record = get_shop("secure-shop.myshopify.com", db_path=db_file)
+    assert record is not None
+    assert record["access_token"] == "shpat_secret_123"
+    assert record["refresh_token"] == "shprt_secret_456"
+
+
+def test_shop_store_postgresql_backend_adapter_uses_pg_placeholders(monkeypatch) -> None:
+    """DATABASE_URL normalizes postgres://, reports postgresql backend, and uses %s placeholders."""
+    from cryptography.fernet import Fernet
+    import utils.shop_store as store
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@db.example.com/stockwise")
+    monkeypatch.setenv("SHOPIFY_TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
+    assert store.get_storage_backend() == "postgresql"
+
+    seen_urls: list[str] = []
+    executed_sql: list[tuple[str, tuple[object, ...] | None]] = []
+    stored_row: dict[str, object] = {}
+
+    class FakeCursor:
+        rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql: str, params=None) -> None:
+            executed_sql.append((sql, params))
+            if "INSERT INTO shops" in sql and params:
+                stored_row.update(
+                    {
+                        "shop_domain": params[0],
+                        "access_token": params[1],
+                        "scopes": params[2],
+                        "installed_at": params[3],
+                        "billing_plan": params[4],
+                        "refresh_token": params[5],
+                        "expires_at": params[6],
+                    }
+                )
+            elif "UPDATE shops SET billing_plan" in sql and params:
+                stored_row["billing_plan"] = params[0]
+
+        def fetchone(self):
+            return dict(stored_row) if stored_row else None
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def fake_connect_postgres(url: str):
+        seen_urls.append(url)
+        return FakeConn()
+
+    monkeypatch.setattr(store, "_connect_postgres", fake_connect_postgres)
+
+    store.upsert_shop(
+        "pg-shop.myshopify.com",
+        "shpat_pg_secret",
+        "read_products,read_orders",
+        refresh_token="shprt_pg_secret",
+        expires_at=1800000000.0,
+    )
+    assert seen_urls[0].startswith("postgresql://")
+    assert any("%s" in sql for sql, _ in executed_sql)
+    assert str(stored_row["access_token"]).startswith("enc:v1:")
+    assert "shpat_pg_secret" not in str(stored_row["access_token"])
+
+    rec = store.get_shop("pg-shop.myshopify.com")
+    assert rec is not None
+    assert rec["access_token"] == "shpat_pg_secret"
+    assert rec["refresh_token"] == "shprt_pg_secret"
+    assert store.update_shop_billing_plan("pg-shop.myshopify.com", "pro") is True
+    assert stored_row["billing_plan"] == "pro"
+
+
+def test_fetch_active_subscription_plan_active_and_free() -> None:
+    """GraphQL subscription checker distinguishes ACTIVE Pro vs Free plans."""
+    import asyncio
+    import httpx
+    from services.shopify_client import fetch_active_subscription_plan
+
+    async def _run() -> None:
+        def active_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "currentAppInstallation": {
+                            "activeSubscriptions": [
+                                {
+                                    "id": "gid://shopify/AppSubscription/1",
+                                    "name": "StockWise AI Pro",
+                                    "status": "ACTIVE",
+                                    "test": True,
+                                    "trialDays": 14,
+                                    "currentPeriodEnd": "2027-01-20T00:00:00Z",
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(active_handler)) as mock_client:
+            pro = await fetch_active_subscription_plan(
+                "brightline-practice.myshopify.com",
+                "shpat_test",
+                client=mock_client,
+            )
+            assert pro["plan"] == "pro"
+            assert pro["status"] == "ACTIVE"
+            assert pro["trial_days"] == 14
+
+        def free_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"data": {"currentAppInstallation": {"activeSubscriptions": []}}},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(free_handler)) as mock_client:
+            free = await fetch_active_subscription_plan(
+                "brightline-practice.myshopify.com",
+                "shpat_test",
+                client=mock_client,
+            )
+            assert free["plan"] == "free"
+            assert free["status"] is None
+
+    asyncio.run(_run())
+
+
+def test_shopify_app_sets_csp_frame_ancestors_header() -> None:
+    """Embedded merchant UI sends Shopify-required Content-Security-Policy frame-ancestors header."""
+    resp = client.get("/shopify/app?shop=brightline-practice.myshopify.com&demo=true")
+    assert resp.status_code == 200
+    csp = resp.headers.get("content-security-policy", "")
+    assert "frame-ancestors https://brightline-practice.myshopify.com https://admin.shopify.com;" in csp
+    assert "AI Inventory Advisor" in resp.text
+    assert "risk-filter" in resp.text
+
+
+def test_shopify_app_ask_endpoint_returns_grounded_answer() -> None:
+    """Embedded AI Advisor endpoint returns structured answers and rejects empty questions."""
+    ok = client.post(
+        "/shopify/app/ask",
+        json={"demo": True, "question": "Which SKUs risk stockout first?"},
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert "headline" in body and body["headline"]
+    assert isinstance(body["key_findings"], list)
+    assert isinstance(body["recommended_actions"], list)
+
+    bad = client.post("/shopify/app/ask", json={"demo": True, "question": "hi"})
+    assert bad.status_code == 422
+
+
+def test_shopify_app_toml_registers_all_mandatory_compliance_webhooks() -> None:
+    """Declarative shopify.app.toml manifest defines 2026-10 scopes and all 4 webhook URIs."""
+    repo_root = Path(__file__).resolve().parent.parent
+    toml_text = (repo_root / "shopify.app.toml").read_text(encoding="utf-8")
+
+    assert 'api_version = "2026-10"' in toml_text
+    assert 'scopes = "read_products,read_orders,read_inventory"' in toml_text
+    for path in (
+        "/shopify/webhooks/app-uninstalled",
+        "/shopify/webhooks/customers-data-request",
+        "/shopify/webhooks/customers-redact",
+        "/shopify/webhooks/shop-redact",
+    ):
+        assert path in toml_text
+    assert "shpss_" not in toml_text
+    assert "shpat_" not in toml_text

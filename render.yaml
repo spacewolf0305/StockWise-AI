@@ -26,3 +26,7 @@ services:
         sync: false
       - key: SHOPIFY_BILLING_TEST_MODE
         value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: SHOPIFY_TOKEN_ENCRYPTION_KEY
+        generateValue: true
