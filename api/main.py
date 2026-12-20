@@ -27,6 +27,8 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from api.shopify_app import router as shopify_app_router
+
 from models.baseline_forecaster import train_and_evaluate_baselines
 from services.genai_assistant import StockWiseAssistant
 from services.inventory_engine import (
@@ -44,7 +46,7 @@ from utils.shopify_merger import merge_shopify_exports
 
 load_dotenv()
 
-API_VERSION = "3.1.0"
+API_VERSION = "3.2.0"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 
@@ -75,6 +77,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
+
+app.include_router(shopify_app_router)
 
 
 class ShopifyProductItem(BaseModel):

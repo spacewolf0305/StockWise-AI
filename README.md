@@ -79,7 +79,8 @@ Evaluated on `data/sample_sales.csv` (18 months: `2024-07-01` to `2025-12-31`; 6
 StockWise-AI/
 ├── api/
 │   ├── __init__.py
-│   └── main.py                        # FastAPI commercial REST backend (CORS, CSV, Shopify JSON/CSV)
+│   ├── main.py                        # FastAPI commercial REST backend (CORS, CSV, Shopify JSON/CSV)
+│   └── shopify_app.py                 # Shopify OAuth, GDPR webhooks, billing, privacy/support & UI
 ├── app.py                             # Interactive 4-tab Streamlit + Plotly dashboard
 ├── data/
 │   ├── .gitkeep
@@ -98,13 +99,15 @@ StockWise-AI/
 ├── services/
 │   ├── __init__.py
 │   ├── inventory_engine.py            # Safety stock, ROP, risk tiers, reorder quantities & assumptions
-│   └── genai_assistant.py             # Grounded Google Gemini assistant (structured outputs + fallback)
+│   ├── genai_assistant.py             # Grounded Google Gemini assistant (structured outputs + fallback)
+│   └── shopify_client.py              # Shopify Admin API sync, HMAC helpers & Billing GraphQL client
 ├── utils/
 │   ├── __init__.py
 │   ├── data_generator.py              # Reproducible multi-SKU retail sales + POS anomaly generator
 │   ├── data_loader.py                 # Defensive CSV/Excel ingestion, column mapper, cleaning audit
 │   ├── database.py                    # Parameterized auto-migrating SQLite persistence layer
 │   ├── feature_engineering.py         # 14 leakage-free time-series features + chronological split
+│   ├── shop_store.py                  # Parameterized SQLite token store for installed Shopify shops
 │   └── shopify_merger.py              # 1-click Shopify Orders + Products CSV merger
 ├── tests/
 │   ├── __init__.py
@@ -148,7 +151,7 @@ Copy-Item .env.example .env
 python -m utils.data_generator
 python -m utils.database
 
-# 5. Run automated test suite (61 unit, integration & API tests)
+# 5. Run automated test suite (73 unit, integration, API & Shopify App tests)
 pytest -v
 
 # 6. Launch interactive dashboard (or FastAPI backend)

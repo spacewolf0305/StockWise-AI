@@ -1,0 +1,667 @@
+"""Shopify App Router: OAuth install/callback, merchant UI, billing, GDPR webhooks, and legal pages."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import secrets
+import time
+from io import BytesIO
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+import pandas as pd
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from pydantic import BaseModel
+
+from models.baseline_forecaster import train_and_evaluate_baselines
+from services.inventory_engine import (
+    InventoryRecommendation,
+    build_inventory_report,
+    build_supplier_purchase_orders,
+)
+from services.shopify_client import (
+    build_panel_from_shopify_admin_payload,
+    create_pro_subscription,
+    fetch_shop_inventory_and_orders,
+    is_valid_shop_domain,
+    verify_oauth_hmac,
+    verify_webhook_hmac,
+)
+from utils.shop_store import delete_shop, get_shop, upsert_shop
+from utils.shopify_merger import build_demo_shopify_exports, merge_shopify_exports
+
+router = APIRouter(prefix="/shopify", tags=["Shopify App"])
+
+SHOPIFY_SCOPES = "read_products,read_orders,read_inventory"
+MIN_FORECAST_DAYS = 60
+STATE_TTL_SECONDS = 600  # 10 minutes
+
+
+def _get_shopify_config() -> tuple[str, str, str, bool]:
+    """Read Shopify App credentials & runtime configuration from environment."""
+    api_key = os.getenv("SHOPIFY_API_KEY", "").strip()
+    api_secret = os.getenv("SHOPIFY_API_SECRET", "").strip()
+    app_url = os.getenv("SHOPIFY_APP_URL", "https://stockwise-ai-api.onrender.com").rstrip("/")
+    test_mode = os.getenv("SHOPIFY_BILLING_TEST_MODE", "true").strip().lower() != "false"
+    return api_key, api_secret, app_url, test_mode
+
+
+def _sign_state(shop: str, api_secret: str) -> str:
+    """Create a stateless HMAC-signed CSRF state token bound to shop & timestamp."""
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(8)
+    payload = f"{ts}.{nonce}.{shop.lower()}"
+    sig = hmac.new(api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{ts}.{nonce}.{sig}"
+
+
+def _verify_state(state: str, shop: str, api_secret: str) -> bool:
+    """Verify HMAC signature and freshness of the OAuth CSRF state token."""
+    parts = state.split(".")
+    if len(parts) != 3 or not api_secret:
+        return False
+    ts_str, nonce, provided_sig = parts
+    try:
+        ts = int(ts_str)
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > STATE_TTL_SECONDS:
+        return False
+    payload = f"{ts_str}.{nonce}.{shop.lower()}"
+    expected_sig = hmac.new(
+        api_secret.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected_sig, provided_sig)
+
+
+def _run_fast_forecast(
+    sales_df: pd.DataFrame,
+) -> tuple[list[InventoryRecommendation], pd.DataFrame, list[str]]:
+    """Run StockWise Fast-Mode ML forecasting and return recommendations + PO DataFrame."""
+    forecast_map: dict[str, tuple[pd.DataFrame, str, float]] = {}
+    skipped: list[str] = []
+
+    for product_id, group_df in sales_df.groupby("product_id", sort=True):
+        pid = str(product_id)
+        ordered = group_df.sort_values("date").reset_index(drop=True)
+        if len(ordered) < MIN_FORECAST_DAYS:
+            skipped.append(pid)
+            continue
+        effective_test = min(60, max(7, len(ordered) // 5))
+        res = train_and_evaluate_baselines(ordered, test_days=effective_test, random_state=42)
+        forecast_map[pid] = (res.forecast_30d_df, res.best_model_name, res.best_metrics.mae)
+
+    if not forecast_map:
+        return [], pd.DataFrame(), skipped
+
+    recs = build_inventory_report(
+        sales_df,
+        forecast_map,
+        service_level=0.95,
+        target_coverage_days=30,
+        overstock_days_threshold=45.0,
+    )
+    po_df = build_supplier_purchase_orders(recs)
+    return recs, po_df, skipped
+
+
+def _load_demo_panel() -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Build built-in Shopify demo dataset so reviewers & new stores see forecasts immediately."""
+    orders_bytes, products_bytes = build_demo_shopify_exports(days=120, seed=42)
+    cleaned_df, _, merge_report = merge_shopify_exports(
+        orders_source=BytesIO(orders_bytes),
+        products_source=BytesIO(products_bytes),
+        orders_filename="demo_orders.csv",
+        products_filename="demo_products.csv",
+        exclude_cancelled=True,
+        default_lead_time_days=7,
+        default_moq=12,
+        default_case_pack_size=6,
+    )
+    info = {
+        "matched_skus": merge_report.matched_skus,
+        "untracked_skus_skipped": merge_report.untracked_skus_skipped,
+        "cancelled_orders_excluded": merge_report.cancelled_rows_excluded,
+        "total_daily_rows": len(cleaned_df),
+    }
+    return cleaned_df, info
+
+
+async def _load_shop_or_demo_data(
+    shop: str | None,
+    demo: bool,
+) -> tuple[list[InventoryRecommendation], pd.DataFrame, str, str | None, str]:
+    """Load forecasts for an installed Shopify store or built-in demo mode.
+
+    Returns: (recommendations, po_df, mode_label, notice_message, active_shop)
+    """
+    active_shop = (shop or "").strip().lower()
+    if not demo and active_shop and is_valid_shop_domain(active_shop):
+        record = get_shop(active_shop)
+        if record is not None:
+            try:
+                products, orders = await fetch_shop_inventory_and_orders(
+                    active_shop,
+                    record["access_token"],
+                    days=180,
+                )
+                panel_df, _ = build_panel_from_shopify_admin_payload(products, orders)
+                if not panel_df.empty:
+                    recs, po_df, _ = _run_fast_forecast(panel_df)
+                    if recs:
+                        return recs, po_df, "Live Store Data", None, active_shop
+                notice = (
+                    f"Connected to {active_shop}, but fewer than {MIN_FORECAST_DAYS} daily order "
+                    "records are available for tracked SKUs yet. Showing built-in Shopify demo "
+                    "forecasts so you can preview the full workflow."
+                )
+                demo_df, _ = _load_demo_panel()
+                recs, po_df, _ = _run_fast_forecast(demo_df)
+                return recs, po_df, "Demo Preview (New Store)", notice, active_shop
+            except httpx.HTTPError as exc:
+                notice = (
+                    f"Unable to sync live orders from {active_shop} ({exc.__class__.__name__}). "
+                    "Showing built-in demo preview instead."
+                )
+                demo_df, _ = _load_demo_panel()
+                recs, po_df, _ = _run_fast_forecast(demo_df)
+                return recs, po_df, "Demo Preview (Sync Error)", notice, active_shop
+
+    demo_df, _ = _load_demo_panel()
+    recs, po_df, _ = _run_fast_forecast(demo_df)
+    notice = None
+    if not active_shop:
+        notice = (
+            "Previewing with built-in Shopify sample store data. "
+            "Install the app on a Shopify store to sync live products and orders."
+        )
+    elif not demo:
+        notice = (
+            f"Store '{active_shop}' is not installed yet. Use /shopify/install?shop={active_shop} "
+            "to authorize read-only access—showing demo preview below."
+        )
+    return recs, po_df, "Shopify Demo Preview", notice, active_shop
+
+
+def _render_dashboard_html(
+    recs: list[InventoryRecommendation],
+    mode_label: str,
+    notice: str | None,
+    active_shop: str,
+    is_installed: bool,
+) -> str:
+    """Render a clean, modern dark-theme merchant dashboard HTML page."""
+    critical = sum(1 for r in recs if r.risk_level == "CRITICAL")
+    overstock = sum(1 for r in recs if r.risk_level == "OVERSTOCK")
+    reorder_units = sum(int(r.suggested_reorder_qty) for r in recs)
+
+    risk_colors = {
+        "CRITICAL": "#ff4d4f",
+        "HIGH": "#faad14",
+        "OVERSTOCK": "#52c41a",
+        "HEALTHY": "#38bdf8",
+    }
+
+    rows_html = []
+    for r in recs:
+        color = risk_colors.get(r.risk_level, "#94a3b8")
+        dos = f"{r.days_of_supply:.1f}d" if r.days_of_supply is not None else "∞"
+        rows_html.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(r.product_id))}</strong><br>"
+            f"<span class='muted'>{html.escape(str(r.product_name))}</span></td>"
+            f"<td><span class='badge' style='border-color:{color};color:{color};'>"
+            f"{html.escape(r.risk_level)}</span></td>"
+            f"<td class='num'>{int(r.current_stock):,}</td>"
+            f"<td class='num'>{r.forecast_7d_units:.1f}</td>"
+            f"<td class='num'>{r.forecast_30d_units:.1f}</td>"
+            f"<td class='num'>{dos}</td>"
+            f"<td class='num'><strong>{int(r.suggested_reorder_qty):,}</strong></td>"
+            f"<td class='muted'>{html.escape(str(r.forecast_model_used))} "
+            f"(MAE {r.model_mae:.2f})</td>"
+            "</tr>"
+        )
+
+    po_params = urlencode({"demo": "true"} if not is_installed else {"shop": active_shop})
+    notice_html = (
+        f"<div class='notice'>{html.escape(notice)}</div>" if notice else ""
+    )
+    upgrade_btn = (
+        "<button class='btn btn-primary' onclick='upgradePro()'>"
+        "Upgrade to Pro ($19/mo · 14-day free trial)</button>"
+        if is_installed
+        else "<a class='btn btn-primary' href='/shopify/app?demo=true'>Refresh Demo</a>"
+    )
+    shop_js = json.dumps(active_shop)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>StockWise AI — Shopify Inventory Intelligence</title>
+<style>
+  :root {{
+    color-scheme: dark;
+    --bg: #0e1117;
+    --panel: #161b26;
+    --border: #262f40;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #6366f1;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); padding: 24px; line-height: 1.5;
+  }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; }}
+  header {{
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 16px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }}
+  h1 {{ margin: 0; font-size: 1.55rem; letter-spacing: -0.02em; }}
+  .subtitle {{ color: var(--muted); font-size: 0.9rem; margin-top: 4px; }}
+  .pill {{
+    display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem;
+    background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: var(--accent);
+    margin-left: 8px; vertical-align: middle;
+  }}
+  .actions {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+  .btn {{
+    display: inline-flex; align-items: center; padding: 9px 15px; border-radius: 8px;
+    font-weight: 600; font-size: 0.88rem; text-decoration: none; cursor: pointer;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+  }}
+  .btn-primary {{
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    border: none; color: #fff;
+  }}
+  .notice {{
+    background: rgba(250, 173, 20, 0.10); border: 1px solid rgba(250, 173, 20, 0.35);
+    color: #fde68a; padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; font-size: 0.9rem;
+  }}
+  .kpis {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 14px; margin-bottom: 22px;
+  }}
+  .card {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+  }}
+  .card-label {{ color: var(--muted); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+  .card-val {{ font-size: 1.75rem; font-weight: 700; margin-top: 6px; }}
+  .table-wrap {{
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    overflow-x: auto;
+  }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
+  th, td {{ padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }}
+  tr:last-child td {{ border-bottom: none; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .muted {{ color: var(--muted); font-size: 0.82rem; }}
+  .badge {{
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid; font-size: 0.74rem; font-weight: 700;
+  }}
+  footer {{
+    margin-top: 22px; color: var(--muted); font-size: 0.82rem;
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
+  }}
+  footer a {{ color: var(--accent); text-decoration: none; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>StockWise AI <span class="pill">{html.escape(mode_label)}</span></h1>
+      <div class="subtitle">Honest 7-day &amp; 30-day ML demand forecasts · Privacy-first · Zero customer PII stored</div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="/shopify/app/po.csv?{po_params}">Download Supplier PO CSV</a>
+      {upgrade_btn}
+    </div>
+  </header>
+
+  {notice_html}
+
+  <section class="kpis">
+    <div class="card">
+      <div class="card-label">Tracked SKUs</div>
+      <div class="card-val">{len(recs)}</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Critical Stockout Risk</div>
+      <div class="card-val" style="color:#ff4d4f;">{critical}</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Overstock SKUs</div>
+      <div class="card-val" style="color:#52c41a;">{overstock}</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Suggested Reorder Units</div>
+      <div class="card-val" style="color:#38bdf8;">{reorder_units:,}</div>
+    </div>
+  </section>
+
+  <section class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>SKU / Product</th>
+          <th>Risk</th>
+          <th class="num">Stock</th>
+          <th class="num">7d Forecast</th>
+          <th class="num">30d Forecast</th>
+          <th class="num">Days Supply</th>
+          <th class="num">Reorder Qty</th>
+          <th>Selected Model</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows_html)}
+      </tbody>
+    </table>
+  </section>
+
+  <footer>
+    <div>Forecasts are evaluated on a chronological holdout window (not guaranteed). Read-only access to products, inventory &amp; order quantities.</div>
+    <div><a href="/shopify/privacy">Privacy Policy</a> · <a href="/shopify/support">Support</a> · <a href="/docs">API Docs</a></div>
+  </footer>
+</div>
+<script>
+async function upgradePro() {{
+  try {{
+    const res = await fetch('/shopify/billing/upgrade', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ shop: {shop_js} }})
+    }});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Billing request failed');
+    window.top.location.href = data.confirmation_url;
+  }} catch (err) {{
+    alert(err.message || 'Unable to start subscription upgrade.');
+  }}
+}}
+</script>
+</body>
+</html>"""
+
+
+@router.get("/install")
+def shopify_install(shop: str = Query(..., description="Merchant *.myshopify.com domain")) -> RedirectResponse:
+    """Start Shopify OAuth installation flow with CSRF state signing."""
+    clean_shop = shop.strip().lower()
+    if not is_valid_shop_domain(clean_shop):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid shop domain. Expected a valid *.myshopify.com hostname.",
+        )
+
+    api_key, api_secret, app_url, _ = _get_shopify_config()
+    if not api_key or not api_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Shopify App credentials (SHOPIFY_API_KEY / SHOPIFY_API_SECRET) are not configured yet.",
+        )
+
+    state = _sign_state(clean_shop, api_secret)
+    params = urlencode(
+        {
+            "client_id": api_key,
+            "scope": SHOPIFY_SCOPES,
+            "redirect_uri": f"{app_url}/shopify/callback",
+            "state": state,
+        }
+    )
+    return RedirectResponse(url=f"https://{clean_shop}/admin/oauth/authorize?{params}", status_code=302)
+
+
+@router.get("/callback")
+async def shopify_callback(request: Request) -> RedirectResponse:
+    """Validate OAuth HMAC + state, exchange auth code for offline token, and persist."""
+    api_key, api_secret, _, _ = _get_shopify_config()
+    if not api_key or not api_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Shopify App credentials are not configured on the server.",
+        )
+
+    params = dict(request.query_params)
+    shop = params.get("shop", "").strip().lower()
+    code = params.get("code", "").strip()
+    state = params.get("state", "").strip()
+
+    if not is_valid_shop_domain(shop):
+        raise HTTPException(status_code=400, detail="Invalid Shopify shop domain.")
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing OAuth code or state parameter.")
+    if not _verify_state(state, shop, api_secret):
+        raise HTTPException(status_code=401, detail="Invalid or expired OAuth state token.")
+    if not verify_oauth_hmac(params, api_secret):
+        raise HTTPException(status_code=401, detail="Invalid Shopify OAuth HMAC signature.")
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        token_resp = await client.post(
+            f"https://{shop}/admin/oauth/access_token",
+            json={
+                "client_id": api_key,
+                "client_secret": api_secret,
+                "code": code,
+            },
+        )
+    if token_resp.status_code != 200:
+        raise HTTPException(status_code=502, detail="Failed to exchange Shopify OAuth token.")
+
+    token_data = token_resp.json()
+    access_token = str(token_data.get("access_token") or "").strip()
+    scopes = str(token_data.get("scope") or SHOPIFY_SCOPES)
+    if not access_token:
+        raise HTTPException(status_code=502, detail="Shopify did not return an access token.")
+
+    upsert_shop(shop_domain=shop, access_token=access_token, scopes=scopes, billing_plan="free")
+    return RedirectResponse(url=f"/shopify/app?shop={shop}", status_code=302)
+
+
+@router.get("/app", response_class=HTMLResponse)
+async def shopify_app_dashboard(
+    shop: str | None = Query(default=None),
+    demo: bool = Query(default=False),
+) -> HTMLResponse:
+    """Render embedded-friendly Shopify merchant demand forecasting dashboard."""
+    recs, _, mode_label, notice, active_shop = await _load_shop_or_demo_data(shop=shop, demo=demo)
+    is_installed = bool(
+        not demo
+        and active_shop
+        and is_valid_shop_domain(active_shop)
+        and get_shop(active_shop) is not None
+    )
+    html_body = _render_dashboard_html(
+        recs=recs,
+        mode_label=mode_label,
+        notice=notice,
+        active_shop=active_shop,
+        is_installed=is_installed,
+    )
+    return HTMLResponse(content=html_body, status_code=200)
+
+
+@router.get("/app/po.csv")
+async def shopify_download_po_csv(
+    shop: str | None = Query(default=None),
+    demo: bool = Query(default=False),
+) -> Response:
+    """Download actionable Supplier Purchase Orders CSV for a shop or demo preview."""
+    _, po_df, _, _, _ = await _load_shop_or_demo_data(shop=shop, demo=demo)
+    csv_bytes = po_df.to_csv(index=False).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="stockwise_purchase_orders.csv"'},
+    )
+
+
+class BillingUpgradeRequest(BaseModel):
+    """Request body for starting a Shopify Pro recurring subscription."""
+
+    shop: str
+
+
+@router.post("/billing/upgrade")
+async def shopify_billing_upgrade(payload: BillingUpgradeRequest) -> dict[str, str]:
+    """Create a $19/month StockWise AI Pro subscription with a 14-day free trial."""
+    clean_shop = payload.shop.strip().lower()
+    if not is_valid_shop_domain(clean_shop):
+        raise HTTPException(status_code=400, detail="Invalid Shopify shop domain.")
+
+    record = get_shop(clean_shop)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Shop is not installed yet.")
+
+    _, _, app_url, test_mode = _get_shopify_config()
+    try:
+        confirmation_url = await create_pro_subscription(
+            shop_domain=clean_shop,
+            access_token=record["access_token"],
+            return_url=f"{app_url}/shopify/app?shop={clean_shop}",
+            test_mode=test_mode,
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {"confirmation_url": confirmation_url}
+
+
+async def _validate_webhook(request: Request) -> tuple[bytes, dict[str, Any]]:
+    """Read raw body, verify X-Shopify-Hmac-Sha256 signature, and parse JSON."""
+    _, api_secret, _, _ = _get_shopify_config()
+    raw_body = await request.body()
+    hmac_header = request.headers.get("x-shopify-hmac-sha256")
+    if not verify_webhook_hmac(raw_body, hmac_header, api_secret):
+        raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature.")
+    try:
+        data = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = {}
+    return raw_body, data if isinstance(data, dict) else {}
+
+
+@router.post("/webhooks/app-uninstalled")
+async def webhook_app_uninstalled(request: Request) -> dict[str, Any]:
+    """Delete shop credentials immediately when a merchant uninstalls StockWise AI."""
+    _, data = await _validate_webhook(request)
+    shop = str(request.headers.get("x-shopify-shop-domain") or data.get("domain") or "").strip().lower()
+    deleted = delete_shop(shop) if shop else False
+    return {"status": "ok", "topic": "app/uninstalled", "deleted": deleted}
+
+
+@router.post("/webhooks/customers-data-request")
+async def webhook_customers_data_request(request: Request) -> dict[str, str]:
+    """Mandatory GDPR webhook: StockWise AI stores zero customer PII."""
+    await _validate_webhook(request)
+    return {
+        "status": "ok",
+        "topic": "customers/data_request",
+        "note": "No customer personal data is stored by StockWise AI.",
+    }
+
+
+@router.post("/webhooks/customers-redact")
+async def webhook_customers_redact(request: Request) -> dict[str, str]:
+    """Mandatory GDPR webhook: acknowledge redaction (zero customer PII stored)."""
+    await _validate_webhook(request)
+    return {
+        "status": "ok",
+        "topic": "customers/redact",
+        "note": "No customer personal data is stored by StockWise AI.",
+    }
+
+
+@router.post("/webhooks/shop-redact")
+async def webhook_shop_redact(request: Request) -> dict[str, Any]:
+    """Mandatory GDPR webhook: erase all shop tokens/records on shop redaction."""
+    _, data = await _validate_webhook(request)
+    shop = str(request.headers.get("x-shopify-shop-domain") or data.get("shop_domain") or "").strip().lower()
+    deleted = delete_shop(shop) if shop else False
+    return {"status": "ok", "topic": "shop/redact", "deleted": deleted}
+
+
+@router.get("/privacy", response_class=HTMLResponse)
+def shopify_privacy_policy() -> HTMLResponse:
+    """Public privacy policy required by the Shopify App Store."""
+    page = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>StockWise AI — Privacy Policy</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background: #0e1117; color: #e2e8f0; max-width: 780px; margin: 40px auto;
+         padding: 0 20px; line-height: 1.65; }
+  h1, h2 { color: #38bdf8; }
+  a { color: #38bdf8; }
+  ul { padding-left: 20px; }
+</style>
+</head>
+<body>
+  <h1>StockWise AI — Privacy Policy</h1>
+  <p><strong>Effective Date:</strong> December 20, 2026</p>
+  <p>StockWise AI is a privacy-first inventory intelligence and demand forecasting app for Shopify merchants.</p>
+  <h2>1. Data We Access (Read-Only)</h2>
+  <ul>
+    <li>Product catalog &amp; SKU inventory levels (<code>read_products</code>, <code>read_inventory</code>).</li>
+    <li>Historical order line-item dates, SKUs, and quantities (<code>read_orders</code>) for demand forecasting.</li>
+    <li>Your Shopify shop domain and offline OAuth access token to keep the app connected.</li>
+  </ul>
+  <h2>2. Zero Customer PII Stored</h2>
+  <p>We do <strong>not</strong> store customer names, email addresses, shipping addresses, phone numbers, or payment details. All forecasts are computed strictly on aggregated daily SKU sales quantities in memory.</p>
+  <h2>3. Data Retention &amp; Deletion</h2>
+  <p>Upon app uninstall (<code>app/uninstalled</code>) or a Shopify <code>shop/redact</code> request, your shop domain and access token are deleted immediately from our database. We also comply with Shopify's <code>customers/data_request</code> and <code>customers/redact</code> webhooks.</p>
+  <h2>4. Contact</h2>
+  <p>For privacy inquiries, visit our <a href="/shopify/support">Support page</a>.</p>
+</body>
+</html>"""
+    return HTMLResponse(content=page, status_code=200)
+
+
+@router.get("/support", response_class=HTMLResponse)
+def shopify_support_page() -> HTMLResponse:
+    """Public merchant support and FAQ page for the Shopify App Store."""
+    page = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>StockWise AI — Merchant Support</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background: #0e1117; color: #e2e8f0; max-width: 780px; margin: 40px auto;
+         padding: 0 20px; line-height: 1.65; }
+  h1, h2 { color: #38bdf8; }
+  a { color: #38bdf8; }
+</style>
+</head>
+<body>
+  <h1>StockWise AI — Support &amp; FAQ</h1>
+  <h2>Why does my new store show Demo Preview?</h2>
+  <p>Honest ML forecasting needs at least 60 days of daily order history per tracked SKU. New stores automatically display a built-in Shopify demo preview so you can explore reorder math and Supplier PO exports right away.</p>
+  <h2>Are demand forecasts guaranteed?</h2>
+  <p>No. Every SKU is benchmarked chronologically on a holdout window so you can see the historical error (MAE) alongside transparent safety-stock assumptions.</p>
+  <h2>Billing &amp; Free Trial</h2>
+  <p>StockWise AI Pro is $19/month with a 14-day free trial handled securely through Shopify Billing. Uninstalling the app cancels recurring billing automatically.</p>
+  <p><a href="/shopify/app?demo=true">Open Demo Dashboard</a> · <a href="/shopify/privacy">Privacy Policy</a></p>
+</body>
+</html>"""
+    return HTMLResponse(content=page, status_code=200)
