@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import secrets
 import time
@@ -38,6 +39,7 @@ from utils.shop_store import delete_shop, get_shop, upsert_shop
 from utils.shopify_merger import build_demo_shopify_exports, merge_shopify_exports
 
 router = APIRouter(prefix="/shopify", tags=["Shopify App"])
+logger = logging.getLogger(__name__)
 
 SHOPIFY_SCOPES = "read_products,read_orders,read_inventory"
 MIN_FORECAST_DAYS = 60
@@ -429,6 +431,7 @@ def _render_dashboard_html(
   </header>
 
   {notice_html}
+  <div id="billing-status" class="notice" style="display:none;"></div>
 
   <section class="kpis">
     <div class="card">
@@ -476,6 +479,11 @@ def _render_dashboard_html(
 </div>
 <script>
 async function upgradePro() {{
+  const statusEl = document.getElementById('billing-status');
+  if (statusEl) {{
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Starting Shopify Pro checkout (14-day free trial)...';
+  }}
   try {{
     const res = await fetch('/shopify/billing/upgrade', {{
       method: 'POST',
@@ -484,9 +492,17 @@ async function upgradePro() {{
     }});
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Billing request failed');
-    window.top.location.href = data.confirmation_url;
+    try {{
+      window.top.location.href = data.confirmation_url;
+    }} catch (_e) {{
+      window.location.href = data.confirmation_url;
+    }}
   }} catch (err) {{
-    alert(err.message || 'Unable to start subscription upgrade.');
+    const msg = (err && err.message) ? err.message : 'Unable to start subscription upgrade.';
+    if (statusEl) {{
+      statusEl.style.display = 'block';
+      statusEl.textContent = 'Upgrade error: ' + msg;
+    }}
   }}
 }}
 </script>
@@ -633,6 +649,7 @@ async def shopify_billing_upgrade(payload: BillingUpgradeRequest) -> dict[str, s
             test_mode=test_mode,
         )
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        logger.warning("Shopify billing upgrade failed for %s: %s", clean_shop, exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return {"confirmation_url": confirmation_url}

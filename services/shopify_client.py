@@ -22,7 +22,7 @@ import pandas as pd
 
 from utils.data_loader import clean_sales_data
 
-SHOPIFY_API_VERSION = "2025-01"
+SHOPIFY_API_VERSION = "2026-10"
 SHOP_DOMAIN_REGEX = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]*\.myshopify\.com$")
 
 
@@ -329,11 +329,22 @@ async def create_pro_subscription(
             headers=headers,
             json={"query": mutation, "variables": variables},
         )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            snippet = resp.text.strip()[:300]
+            raise RuntimeError(
+                f"Shopify billing HTTP {resp.status_code}: {snippet or resp.reason_phrase}"
+            )
         payload = resp.json()
     finally:
         if owns_client:
             await active_client.aclose()
+
+    top_errors = payload.get("errors") or []
+    if top_errors:
+        messages = "; ".join(
+            str(e.get("message") if isinstance(e, dict) else e) for e in top_errors
+        )
+        raise RuntimeError(f"Shopify GraphQL error: {messages}")
 
     result = (payload.get("data") or {}).get("appSubscriptionCreate") or {}
     errors = result.get("userErrors") or []

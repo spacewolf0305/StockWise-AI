@@ -257,3 +257,75 @@ def test_shopify_demo_forecast_cache_populates_and_serves_po_csv() -> None:
     assert po.status_code == 200
     assert "text/csv" in po.headers["content-type"]
     assert "supplier_name" in po.text
+
+
+def test_create_pro_subscription_success_and_graphql_errors() -> None:
+    """Billing helper returns confirmationUrl and surfaces top-level & user GraphQL errors."""
+    import asyncio
+
+    import httpx
+
+    from services.shopify_client import create_pro_subscription
+
+    async def _run() -> None:
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "appSubscriptionCreate": {
+                            "confirmationUrl": "https://brightline-practice.myshopify.com/admin/charges/123",
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as mock_client:
+            url = await create_pro_subscription(
+                "brightline-practice.myshopify.com",
+                "shpat_test",
+                "https://stockwise-ai-api.onrender.com/shopify/app?shop=brightline-practice.myshopify.com",
+                test_mode=True,
+                client=mock_client,
+            )
+            assert "charges/123" in url
+
+        def top_error_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"errors": [{"message": "Access denied for appSubscriptionCreate"}]},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(top_error_handler)) as mock_client:
+            with pytest.raises(RuntimeError, match="Shopify GraphQL error"):
+                await create_pro_subscription(
+                    "brightline-practice.myshopify.com",
+                    "shpat_test",
+                    "https://stockwise-ai-api.onrender.com/shopify/app",
+                    client=mock_client,
+                )
+
+        def user_error_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "appSubscriptionCreate": {
+                            "confirmationUrl": None,
+                            "userErrors": [{"field": ["name"], "message": "Invalid plan"}],
+                        }
+                    }
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(user_error_handler)) as mock_client:
+            with pytest.raises(RuntimeError, match="Shopify billing error"):
+                await create_pro_subscription(
+                    "brightline-practice.myshopify.com",
+                    "shpat_test",
+                    "https://stockwise-ai-api.onrender.com/shopify/app",
+                    client=mock_client,
+                )
+
+    asyncio.run(_run())

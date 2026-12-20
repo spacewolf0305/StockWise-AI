@@ -47,7 +47,7 @@ from utils.shopify_merger import merge_shopify_exports
 
 load_dotenv()
 
-API_VERSION = "3.2.1"
+API_VERSION = "3.2.2"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 

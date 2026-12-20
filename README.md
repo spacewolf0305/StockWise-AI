@@ -151,7 +151,7 @@ Copy-Item .env.example .env
 python -m utils.data_generator
 python -m utils.database
 
-# 5. Run automated test suite (75 unit, integration, API & Shopify App tests)
+# 5. Run automated test suite (76 unit, integration, API & Shopify App tests)
 pytest -v
 
 # 6. Launch interactive dashboard (or FastAPI backend)
