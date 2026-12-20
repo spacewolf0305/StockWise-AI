@@ -100,3 +100,100 @@ def test_malformed_upload_returns_clean_400() -> None:
     )
     assert resp.status_code == 400
     assert "Missing required column" in resp.json()["detail"]
+
+
+def test_root_endpoint_returns_service_metadata() -> None:
+    """Root route returns service discovery metadata for cloud probes."""
+    resp = client.get("/")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["service"] == "stockwise-ai-api"
+    assert body["docs"] == "/docs"
+    assert body["health"] == "/health"
+
+
+def test_shopify_forecast_json_endpoint_builds_recommendations_and_po() -> None:
+    """Structured Shopify Admin JSON payload forecasts demand and tracks unmatched SKUs."""
+    from datetime import date, timedelta
+
+    start = date(2025, 9, 1)
+    orders: list[dict[str, object]] = []
+    for day_idx in range(90):
+        day_str = (start + timedelta(days=day_idx)).isoformat()
+        qty_a = 8 + (day_idx % 5)
+        orders.append({"date": day_str, "sku": "TEE-BLK-M", "quantity": qty_a})
+        if day_idx % 2 == 0:
+            orders.append({"date": day_str, "sku": "MUG-CER-WHT", "quantity": 4 + (day_idx % 3)})
+    orders.append({"date": "2025-11-15", "sku": "UNKNOWN-SKU", "quantity": 2})
+
+    payload = {
+        "products": [
+            {
+                "sku": "TEE-BLK-M",
+                "title": "Black Cotton Tee (M)",
+                "category": "Apparel",
+                "current_stock": 15,
+                "unit_price": 24.0,
+                "unit_cost": 9.5,
+                "supplier_name": "Northstar Textiles",
+                "lead_time_days": 7,
+                "moq": 12,
+                "case_pack_size": 6,
+            },
+            {
+                "sku": "MUG-CER-WHT",
+                "title": "White Ceramic Mug",
+                "category": "Home",
+                "current_stock": 500,
+                "unit_price": 14.0,
+                "unit_cost": None,
+                "supplier_name": "ClayCo",
+                "lead_time_days": 5,
+                "moq": 10,
+                "case_pack_size": 5,
+            },
+        ],
+        "orders": orders,
+        "service_level": 0.95,
+        "target_coverage_days": 30,
+        "overstock_days": 45.0,
+    }
+
+    resp = client.post("/api/v1/shopify/forecast-json", json=payload)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["matched_skus"] == 2
+    assert data["unmatched_order_skus"] == ["UNKNOWN-SKU"]
+    assert len(data["recommendations"]) == 2
+    assert len(data["purchase_orders"]) >= 1
+    for po in data["purchase_orders"]:
+        if po["supplier_name"] == "Northstar Textiles":
+            assert po["order_units"] % 6 == 0
+            assert po["order_units"] >= 12
+
+
+def test_shopify_forecast_json_rejects_unmatched_skus() -> None:
+    """Payload with zero matching product SKUs returns clean HTTP 400."""
+    payload = {
+        "products": [{"sku": "SKU-KNOWN", "current_stock": 20}],
+        "orders": [{"date": "2025-10-01", "sku": "SKU-OTHER", "quantity": 3}],
+    }
+    resp = client.post("/api/v1/shopify/forecast-json", json=payload)
+    assert resp.status_code == 400
+    assert "No order SKUs matched" in resp.json()["detail"]
+
+
+def test_api_deployment_configs_stay_lean_and_secure() -> None:
+    """Cloud deployment files exclude heavy UI/ML packages and enforce security basics."""
+    repo_root = Path(__file__).resolve().parent.parent
+
+    req_api = (repo_root / "requirements-api.txt").read_text(encoding="utf-8").lower()
+    for excluded in ("torch", "streamlit", "plotly", "pytest"):
+        assert excluded not in req_api
+
+    render_yaml = (repo_root / "render.yaml").read_text(encoding="utf-8")
+    assert "healthCheckPath: /health" in render_yaml
+    assert "STOCKWISE_API_KEY" in render_yaml
+
+    dockerfile = (repo_root / "Dockerfile.api").read_text(encoding="utf-8")
+    assert "USER appuser" in dockerfile

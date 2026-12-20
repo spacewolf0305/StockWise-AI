@@ -79,7 +79,7 @@ Evaluated on `data/sample_sales.csv` (18 months: `2024-07-01` to `2025-12-31`; 6
 StockWise-AI/
 ├── api/
 │   ├── __init__.py
-│   └── main.py                        # FastAPI commercial REST backend (Shopify App / SaaS ready)
+│   └── main.py                        # FastAPI commercial REST backend (CORS, CSV, Shopify JSON/CSV)
 ├── app.py                             # Interactive 4-tab Streamlit + Plotly dashboard
 ├── data/
 │   ├── .gitkeep
@@ -118,6 +118,10 @@ StockWise-AI/
 │   ├── test_genai_assistant.py
 │   └── test_end_to_end.py
 ├── requirements.txt
+├── requirements-api.txt               # Lean API runtime deps (512 MB free-tier friendly)
+├── render.yaml                        # 1-click Render Blueprint free web service config
+├── Dockerfile.api                     # Non-root container image for Cloud Run / Railway / Fly.io
+├── .dockerignore
 ├── .env.example
 ├── .gitignore
 └── README.md
@@ -144,12 +148,16 @@ Copy-Item .env.example .env
 python -m utils.data_generator
 python -m utils.database
 
-# 5. Run automated test suite (57 unit, integration & API tests)
+# 5. Run automated test suite (61 unit, integration & API tests)
 pytest -v
 
 # 6. Launch interactive dashboard (or FastAPI backend)
 streamlit run app.py
 # uvicorn api.main:app --reload   # Swagger docs at http://127.0.0.1:8000/docs
+# Key API routes: GET /, GET /health, POST /api/v1/forecast/csv,
+#                 POST /api/v1/shopify/merge-and-forecast,
+#                 POST /api/v1/shopify/forecast-json,
+#                 POST /api/v1/assistant/ask-csv
 ```
 
 ---

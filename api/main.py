@@ -24,6 +24,8 @@ from typing import Any
 import pandas as pd
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 from models.baseline_forecaster import train_and_evaluate_baselines
 from services.genai_assistant import StockWiseAssistant
@@ -42,8 +44,20 @@ from utils.shopify_merger import merge_shopify_exports
 
 load_dotenv()
 
+API_VERSION = "3.1.0"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
+
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:8501,"
+    "http://127.0.0.1:8501,"
+    "http://localhost:3000,"
+    "https://stockwise-ai-retail.streamlit.app"
+)
+_raw_cors_origins = os.getenv("CORS_ALLOWED_ORIGINS", DEFAULT_CORS_ORIGINS)
+ALLOWED_CORS_ORIGINS = [
+    origin.strip() for origin in _raw_cors_origins.split(",") if origin.strip()
+]
 
 app = FastAPI(
     title="StockWise AI API",
@@ -51,8 +65,49 @@ app = FastAPI(
         "Privacy-first demand forecasting, Shopify Orders+Products merging, "
         "MOQ/case-pack reorder math, and grounded Gemini explanations."
     ),
-    version="3.0.0-alpha",
+    version=API_VERSION,
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
+)
+
+
+class ShopifyProductItem(BaseModel):
+    """Product/variant inventory snapshot from Shopify Admin API."""
+
+    sku: str = Field(..., min_length=1, max_length=100)
+    title: str = Field(default="", max_length=200)
+    category: str = Field(default="Shopify", max_length=100)
+    current_stock: int = Field(..., ge=0)
+    unit_price: float = Field(default=0.0, ge=0.0)
+    unit_cost: float | None = Field(default=None, ge=0.0)
+    supplier_name: str = Field(default="Default Supplier", max_length=120)
+    lead_time_days: int = Field(default=7, ge=1, le=90)
+    moq: int = Field(default=1, ge=1, le=10000)
+    case_pack_size: int = Field(default=1, ge=1, le=1000)
+
+
+class ShopifyOrderLineItem(BaseModel):
+    """Single historical Shopify order line aggregated by calendar date."""
+
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    sku: str = Field(..., min_length=1, max_length=100)
+    quantity: int = Field(..., ge=0)
+
+
+class ShopifyJsonForecastRequest(BaseModel):
+    """Structured JSON request payload from a Shopify App backend."""
+
+    products: list[ShopifyProductItem] = Field(..., min_length=1, max_length=500)
+    orders: list[ShopifyOrderLineItem] = Field(..., min_length=1, max_length=50000)
+    service_level: float = Field(default=0.95, ge=0.5, le=0.999)
+    target_coverage_days: int = Field(default=30, ge=1, le=90)
+    overstock_days: float = Field(default=45.0, ge=15.0, le=365.0)
 
 
 def verify_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
@@ -127,13 +182,24 @@ def _forecast_and_recommend(
     return recs, po_df, skipped_short_skus
 
 
+@app.get("/", tags=["System"])
+def root() -> dict[str, str]:
+    """Basic API discovery metadata."""
+    return {
+        "service": "stockwise-ai-api",
+        "version": API_VERSION,
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.get("/health", tags=["System"])
 def health_check() -> dict[str, str]:
     """Liveness probe for cloud hosts (Render, Cloud Run, Railway, etc.)."""
     return {
         "status": "ok",
         "service": "stockwise-ai-api",
-        "version": "3.0.0-alpha",
+        "version": API_VERSION,
     }
 
 
@@ -224,6 +290,99 @@ async def shopify_merge_and_forecast(
             "unmatched_order_skus": list(merge_report.unmatched_order_skus),
         },
         "cleaning_report": asdict(cleaning_report),
+        "sales_summary": compute_sales_summary(cleaned_df),
+        "skipped_short_skus": skipped,
+        "recommendations": [r.to_dict() for r in recs],
+        "purchase_orders": po_df.to_dict(orient="records"),
+    }
+
+
+@app.post(
+    "/api/v1/shopify/forecast-json",
+    tags=["Shopify"],
+    dependencies=[Depends(verify_api_key)],
+)
+def shopify_forecast_json(payload: ShopifyJsonForecastRequest) -> dict[str, Any]:
+    """Forecast demand and build POs from structured Shopify Admin API JSON payloads."""
+    product_map: dict[str, ShopifyProductItem] = {
+        item.sku.strip(): item for item in payload.products if item.sku.strip()
+    }
+    if not product_map:
+        raise HTTPException(status_code=400, detail="At least one non-empty product SKU is required.")
+
+    raw_orders = pd.DataFrame(
+        [
+            {"date": o.date, "sku": o.sku.strip(), "quantity": o.quantity}
+            for o in payload.orders
+        ]
+    )
+    raw_orders["date"] = pd.to_datetime(raw_orders["date"], format="%Y-%m-%d", errors="coerce")
+    if raw_orders["date"].isna().any():
+        raise HTTPException(
+            status_code=400,
+            detail="One or more order dates are invalid calendar dates (expected YYYY-MM-DD).",
+        )
+
+    order_skus = set(raw_orders["sku"].unique())
+    unmatched_order_skus = sorted(sku for sku in order_skus if sku not in product_map)
+    matched_orders = raw_orders.loc[raw_orders["sku"].isin(product_map)].copy()
+
+    if matched_orders.empty:
+        raise HTTPException(
+            status_code=400,
+            detail="No order SKUs matched any provided product SKUs.",
+        )
+
+    daily_orders = (
+        matched_orders.groupby(["sku", "date"], as_index=False)["quantity"]
+        .sum()
+        .rename(columns={"quantity": "units_sold"})
+    )
+
+    min_date = daily_orders["date"].min()
+    max_date = daily_orders["date"].max()
+    full_calendar = pd.date_range(min_date, max_date, freq="D")
+
+    matched_skus = sorted(daily_orders["sku"].unique())
+    panel_frames: list[pd.DataFrame] = []
+    for sku in matched_skus:
+        prod = product_map[sku]
+        sku_sales = (
+            daily_orders.loc[daily_orders["sku"] == sku, ["date", "units_sold"]]
+            .set_index("date")
+            .reindex(full_calendar, fill_value=0)
+            .rename_axis("date")
+            .reset_index()
+        )
+        sku_sales["product_id"] = sku
+        sku_sales["product_name"] = prod.title.strip() or sku
+        sku_sales["category"] = prod.category.strip() or "Shopify"
+        sku_sales["current_stock"] = prod.current_stock
+        sku_sales["unit_price"] = prod.unit_price
+        sku_sales["unit_cost"] = prod.unit_cost if prod.unit_cost is not None else 0.0
+        sku_sales["supplier_name"] = prod.supplier_name.strip() or "Default Supplier"
+        sku_sales["lead_time_days"] = prod.lead_time_days
+        sku_sales["moq"] = prod.moq
+        sku_sales["case_pack_size"] = prod.case_pack_size
+        panel_frames.append(sku_sales)
+
+    panel_df = pd.concat(panel_frames, ignore_index=True)
+
+    try:
+        cleaned_df, _ = clean_sales_data(panel_df, aggregate_order_rows=False)
+        recs, po_df, skipped = _forecast_and_recommend(
+            cleaned_df,
+            service_level=payload.service_level,
+            target_coverage_days=payload.target_coverage_days,
+            overstock_days=payload.overstock_days,
+            test_days=60,
+        )
+    except (DataValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "matched_skus": len(matched_skus),
+        "unmatched_order_skus": unmatched_order_skus,
         "sales_summary": compute_sales_summary(cleaned_df),
         "skipped_short_skus": skipped,
         "recommendations": [r.to_dict() for r in recs],
