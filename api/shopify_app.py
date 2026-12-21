@@ -48,6 +48,10 @@ logger = logging.getLogger(__name__)
 SHOPIFY_SCOPES = "read_products,read_orders,read_inventory"
 MIN_FORECAST_DAYS = 60
 STATE_TTL_SECONDS = 600  # 10 minutes
+SESSION_TTL_SECONDS = 3600  # app session token lifetime after a verified Shopify launch
+LAUNCH_HMAC_MAX_AGE_SECONDS = 3600  # reject replayed Shopify launch URLs older than this
+SESSION_HEADER = "x-stockwise-session"
+SESSION_QUERY_PARAM = "sw_session"  # not "session": Shopify uses that name in launch URLs
 CACHE_TTL_SECONDS = 300  # 5 minutes
 MAX_CACHE_ENTRIES = 32
 
@@ -133,6 +137,84 @@ def _verify_state(state: str, shop: str, api_secret: str) -> bool:
         hashlib.sha256,
     ).hexdigest()
     return hmac.compare_digest(expected_sig, provided_sig)
+
+
+def _mint_session_token(shop: str, api_secret: str) -> str:
+    """Issue a short-lived token proving this browser opened the app for `shop`."""
+    exp = str(int(time.time()) + SESSION_TTL_SECONDS)
+    payload = f"session.{exp}.{shop.lower()}"
+    sig = hmac.new(api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _verify_session_token(token: str | None, shop: str, api_secret: str) -> bool:
+    if not token or not api_secret:
+        return False
+    parts = token.split(".")
+    if len(parts) != 2:
+        return False
+    exp_str, provided_sig = parts
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    payload = f"session.{exp_str}.{shop.lower()}"
+    expected_sig = hmac.new(
+        api_secret.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected_sig, provided_sig)
+
+
+def _is_fresh_shopify_launch(params: dict[str, str], shop: str, api_secret: str) -> bool:
+    """True when Shopify itself signed this app-load URL (hmac + recent timestamp)."""
+    if params.get("shop", "").strip().lower() != shop:
+        return False
+    try:
+        ts = int(params.get("timestamp", ""))
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > LAUNCH_HMAC_MAX_AGE_SECONDS:
+        return False
+    return verify_oauth_hmac(params, api_secret)
+
+
+def _request_is_authorized_for_shop(request: Request, shop: str) -> bool:
+    """Only a Shopify-signed launch or our own session token may read live shop data.
+
+    Without this, anyone who knows a merchant's *.myshopify.com domain could pass
+    ?shop=... and read that store's products, forecasts and purchase orders.
+    """
+    if not shop or not is_valid_shop_domain(shop):
+        return False
+    _, api_secret, _, _ = _get_shopify_config()
+    if not api_secret:
+        return False
+    token = request.headers.get(SESSION_HEADER) or request.query_params.get(SESSION_QUERY_PARAM)
+    if _verify_session_token(token, shop, api_secret):
+        return True
+    return _is_fresh_shopify_launch(dict(request.query_params), shop, api_secret)
+
+
+def _clean_shop(shop: str | None) -> str:
+    """Lower-case the shop and drop anything that is not a real *.myshopify.com domain."""
+    candidate = (shop or "").strip().lower()
+    return candidate if is_valid_shop_domain(candidate) else ""
+
+
+def _js_string(value: str) -> str:
+    """JSON-encode for an inline <script> without letting `</script>` break out."""
+    return (
+        json.dumps(value)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _run_fast_forecast(
@@ -247,16 +329,20 @@ async def _get_valid_access_token(shop_domain: str) -> str | None:
 async def _load_shop_or_demo_data(
     shop: str | None,
     demo: bool,
+    authorized: bool = False,
 ) -> tuple[list[InventoryRecommendation], pd.DataFrame, str, str | None, str]:
     """Load forecasts for an installed Shopify store or built-in demo mode.
+
+    Live store data is only loaded when `authorized` is True (a Shopify-signed
+    launch or a valid StockWise session token); otherwise the demo is shown.
 
     Uses a 5-minute TTL cache and asyncio.to_thread so CPU-bound ML never blocks
     the asyncio event loop or causes health-check timeouts.
 
     Returns: (recommendations, po_df, mode_label, notice_message, active_shop)
     """
-    active_shop = (shop or "").strip().lower()
-    is_live_candidate = bool(not demo and active_shop and is_valid_shop_domain(active_shop))
+    active_shop = _clean_shop(shop)
+    is_live_candidate = bool(not demo and active_shop and authorized)
 
     if is_live_candidate:
         record = get_shop(active_shop)
@@ -324,9 +410,11 @@ async def _load_shop_or_demo_data(
             "Install the app on a Shopify store to sync live products and orders."
         )
     elif not demo:
+        # Same message whether or not the shop is installed, so this page can't be
+        # used to discover which stores use the app.
         notice = (
-            f"Store '{active_shop}' is not installed yet. Use /shopify/install?shop={active_shop} "
-            "to authorize read-only access—showing demo preview below."
+            f"To see live data for '{active_shop}', open StockWise AI from your Shopify admin "
+            f"(or install it via /shopify/install?shop={active_shop}). Showing demo preview below."
         )
     return recs, po_df, "Shopify Demo Preview", notice, active_shop
 
@@ -345,6 +433,7 @@ def _render_dashboard_html(
     active_shop: str,
     is_installed: bool,
     billing_plan: str = "free",
+    session_token: str = "",
 ) -> str:
     """Render a clean, modern dark-theme merchant dashboard HTML page."""
     critical = sum(1 for r in recs if r.risk_level == "CRITICAL")
@@ -380,7 +469,11 @@ def _render_dashboard_html(
             "</tr>"
         )
 
-    po_params = urlencode({"demo": "true"} if not is_installed else {"shop": active_shop})
+    po_params = urlencode(
+        {"demo": "true"}
+        if not is_installed
+        else {"shop": active_shop, SESSION_QUERY_PARAM: session_token}
+    )
     notice_html = (
         f"<div class='notice'>{html.escape(notice)}</div>" if notice else ""
     )
@@ -396,7 +489,8 @@ def _render_dashboard_html(
     else:
         plan_pill = ""
         upgrade_btn = "<a class='btn btn-primary' href='/shopify/app?demo=true'>Refresh Demo</a>"
-    shop_js = json.dumps(active_shop)
+    shop_js = _js_string(active_shop)
+    session_js = _js_string(session_token)
     demo_js = "false" if is_installed else "true"
 
     return f"""<!DOCTYPE html>
@@ -633,7 +727,7 @@ async function askAdvisor(ev) {{
   try {{
     const res = await fetch('/shopify/app/ask', {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
+      headers: {{ 'Content-Type': 'application/json', 'X-StockWise-Session': {session_js} }},
       body: JSON.stringify({{ shop: {shop_js} || null, demo: {demo_js}, question }})
     }});
     const data = await res.json();
@@ -663,7 +757,7 @@ async function upgradePro() {{
   try {{
     const res = await fetch('/shopify/billing/upgrade', {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
+      headers: {{ 'Content-Type': 'application/json', 'X-StockWise-Session': {session_js} }},
       body: JSON.stringify({{ shop: {shop_js} }})
     }});
     const data = await res.json();
@@ -764,22 +858,32 @@ async def shopify_callback(request: Request) -> RedirectResponse:
         expires_at=expires_at,
     )
     _evict_shop_cache(shop)
-    return RedirectResponse(url=f"/shopify/app?shop={shop}", status_code=302)
+    # Freshly authorized via OAuth, so hand the merchant a signed session for the dashboard.
+    session_token = _mint_session_token(shop, api_secret)
+    return RedirectResponse(
+        url=f"/shopify/app?{urlencode({'shop': shop, SESSION_QUERY_PARAM: session_token})}",
+        status_code=302,
+    )
 
 
 @router.get("/app", response_class=HTMLResponse)
 async def shopify_app_dashboard(
+    request: Request,
     shop: str | None = Query(default=None),
     demo: bool = Query(default=False),
 ) -> HTMLResponse:
     """Render embedded-friendly Shopify merchant demand forecasting dashboard."""
-    recs, _, mode_label, notice, active_shop = await _load_shop_or_demo_data(shop=shop, demo=demo)
-    shop_record = (
-        get_shop(active_shop)
-        if not demo and active_shop and is_valid_shop_domain(active_shop)
-        else None
+    clean_shop = _clean_shop(shop)
+    authorized = bool(not demo and clean_shop and _request_is_authorized_for_shop(request, clean_shop))
+    recs, _, mode_label, notice, active_shop = await _load_shop_or_demo_data(
+        shop=clean_shop, demo=demo, authorized=authorized
     )
+    shop_record = get_shop(active_shop) if authorized else None
     is_installed = shop_record is not None
+    session_token = ""
+    if is_installed:
+        _, api_secret, _, _ = _get_shopify_config()
+        session_token = _mint_session_token(active_shop, api_secret)
     billing_plan = str((shop_record or {}).get("billing_plan") or "free")
 
     if is_installed:
@@ -800,6 +904,7 @@ async def shopify_app_dashboard(
         active_shop=active_shop,
         is_installed=is_installed,
         billing_plan=billing_plan,
+        session_token=session_token,
     )
     return HTMLResponse(
         content=html_body,
@@ -817,9 +922,13 @@ class ShopifyAskRequest(BaseModel):
 
 
 @router.post("/app/ask")
-async def shopify_app_ask(payload: ShopifyAskRequest) -> dict[str, Any]:
+async def shopify_app_ask(payload: ShopifyAskRequest, request: Request) -> dict[str, Any]:
     """Answer an inventory question strictly grounded in the store's current forecasts."""
-    recs, _, _, _, _ = await _load_shop_or_demo_data(shop=payload.shop, demo=payload.demo)
+    clean_shop = _clean_shop(payload.shop)
+    authorized = bool(clean_shop and _request_is_authorized_for_shop(request, clean_shop))
+    recs, _, _, _, _ = await _load_shop_or_demo_data(
+        shop=clean_shop, demo=payload.demo, authorized=authorized
+    )
     summary = {
         "num_products": len(recs),
         "critical_count": sum(1 for r in recs if r.risk_level == "CRITICAL"),
@@ -853,11 +962,16 @@ async def shopify_app_ask(payload: ShopifyAskRequest) -> dict[str, Any]:
 
 @router.get("/app/po.csv")
 async def shopify_download_po_csv(
+    request: Request,
     shop: str | None = Query(default=None),
     demo: bool = Query(default=False),
 ) -> Response:
     """Download actionable Supplier Purchase Orders CSV for a shop or demo preview."""
-    _, po_df, _, _, _ = await _load_shop_or_demo_data(shop=shop, demo=demo)
+    clean_shop = _clean_shop(shop)
+    authorized = bool(not demo and clean_shop and _request_is_authorized_for_shop(request, clean_shop))
+    _, po_df, _, _, _ = await _load_shop_or_demo_data(
+        shop=clean_shop, demo=demo, authorized=authorized
+    )
     csv_bytes = po_df.to_csv(index=False).encode("utf-8")
     return Response(
         content=csv_bytes,
@@ -873,11 +987,15 @@ class BillingUpgradeRequest(BaseModel):
 
 
 @router.post("/billing/upgrade")
-async def shopify_billing_upgrade(payload: BillingUpgradeRequest) -> dict[str, str]:
+async def shopify_billing_upgrade(
+    payload: BillingUpgradeRequest, request: Request
+) -> dict[str, str]:
     """Create a $19/month StockWise AI Pro subscription with a 14-day free trial."""
     clean_shop = payload.shop.strip().lower()
     if not is_valid_shop_domain(clean_shop):
         raise HTTPException(status_code=400, detail="Invalid Shopify shop domain.")
+    if not _request_is_authorized_for_shop(request, clean_shop):
+        raise HTTPException(status_code=401, detail="Open StockWise AI from your Shopify admin first.")
 
     record = get_shop(clean_shop)
     if record is None:
