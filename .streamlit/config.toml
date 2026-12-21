@@ -1,5 +1,7 @@
 [server]
 headless = true
+# Match the 20 MB cap enforced in utils/data_loader.py (Streamlit's default label says 200MB)
+maxUploadSize = 20
 
 [browser]
 gatherUsageStats = false
