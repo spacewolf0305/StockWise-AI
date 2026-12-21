@@ -665,7 +665,9 @@ def main() -> None:
             st.success(f"Connected ({assistant.model_name})")
         else:
             st.info(
-                "Running in **Offline Fallback Mode**. Add `GEMINI_API_KEY` to your local `.env` file to enable live Gemini explanations."
+                "Running in **Offline Mode**: AI explanations are generated from rule-based "
+                "templates grounded in your forecast table. (Self-hosting? Set `GEMINI_API_KEY` "
+                "to switch on live Gemini explanations.)"
             )
 
     # --- Interactive Column Mapper for Custom Shopify / Excel Exports ---
