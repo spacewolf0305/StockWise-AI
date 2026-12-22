@@ -811,6 +811,22 @@ def main() -> None:
                 f"Daily rows built: **{mrep.final_daily_rows}** "
                 f"(`{mrep.date_start}` → `{mrep.date_end}`)"
             )
+            if getattr(mrep, "order_level_fields_filled", 0):
+                st.caption(
+                    f"Extra items in multi-item orders given their order's date: "
+                    f"**{mrep.order_level_fields_filled}**"
+                )
+            if getattr(mrep, "order_lines_sku_normalized", 0):
+                st.caption(
+                    f"Order lines matched after fixing SKU case/spaces: "
+                    f"**{mrep.order_lines_sku_normalized}**"
+                )
+            if getattr(mrep, "skus_missing_cost", ()):
+                st.warning(
+                    "No cost price in Shopify for: "
+                    + ", ".join(mrep.skus_missing_cost[:10])
+                    + ". Their purchase-order cost is left blank; add 'Cost per item' in Shopify."
+                )
             if mrep.unmatched_order_skus:
                 sample_unmatched = ", ".join(mrep.unmatched_order_skus[:10])
                 st.caption(

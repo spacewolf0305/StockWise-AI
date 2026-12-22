@@ -46,6 +46,12 @@ class ShopifyMergeReport:
     date_start: str
     date_end: str
     final_daily_rows: int
+    # Extra line items whose order date / cancellation was filled in from their order.
+    order_level_fields_filled: int = 0
+    # Order lines whose SKU only matched after ignoring case and stray spaces.
+    order_lines_sku_normalized: int = 0
+    # Tracked SKUs with no cost price; their PO lines show a blank cost.
+    skus_missing_cost: tuple[str, ...] = ()
 
 
 def _find_column(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
@@ -137,11 +143,13 @@ def parse_shopify_products_csv(
         if price_col is not None
         else 0.0
     )
-    work["unit_cost"] = (
-        pd.to_numeric(raw_df[cost_col], errors="coerce").fillna(0.0).clip(lower=0.0)
+    raw_cost = (
+        pd.to_numeric(raw_df[cost_col], errors="coerce")
         if cost_col is not None
-        else 0.0
+        else pd.Series(float("nan"), index=raw_df.index)
     )
+    work["cost_missing"] = raw_cost.isna() | (raw_cost <= 0)
+    work["unit_cost"] = raw_cost.fillna(0.0).clip(lower=0.0)
     work["raw_stock"] = pd.to_numeric(raw_df[inv_col], errors="coerce")
 
     for i, opt_col in enumerate(opt_cols, start=1):
@@ -194,7 +202,10 @@ def parse_shopify_products_csv(
     )
 
     catalog = catalog.drop_duplicates(subset=["product_id"], keep="last").reset_index(drop=True)
+    missing_cost = work.drop_duplicates(subset=["sku"], keep="last")
+    skus_missing_cost = tuple(sorted(missing_cost.loc[missing_cost["cost_missing"], "sku"].astype(str)))
     stats = {
+        "skus_missing_cost": skus_missing_cost,
         "products_rows_read": products_rows_read,
         "tracked_skus_found": len(catalog),
         "untracked_skus_skipped": untracked_skus_skipped,
@@ -223,6 +234,25 @@ def parse_shopify_orders_csv(
         )
 
     work = raw_df.copy()
+
+    # Shopify writes one row per line item, but leaves order-level fields (like
+    # "Created at" and "Cancelled at") blank on an order's extra rows. Copy them
+    # down from the order's own first row, matched by the order number ("Name").
+    order_col = _find_column(raw_df, ("Name", "Order", "Order name", "Order number"))
+    order_level_fields_filled = 0
+    if order_col is not None:
+        order_ids = work[order_col].astype("string").str.strip().replace("", pd.NA)
+        if order_ids.notna().any() and order_ids.dropna().str.startswith("#").mean() >= 0.5:
+            for col in (date_col, cancelled_col):
+                if col is None:
+                    continue
+                values = work[col].astype("string").str.strip().replace("", pd.NA)
+                from_order = values.groupby(order_ids).transform("first")
+                fillable = values.isna() & from_order.notna() & order_ids.notna()
+                if col == date_col:
+                    order_level_fields_filled = int(fillable.sum())
+                work[col] = values.where(~fillable, from_order)
+
     cancelled_rows_excluded = 0
     if exclude_cancelled and cancelled_col is not None:
         cancelled_vals = work[cancelled_col].astype("string").str.strip().replace("", pd.NA)
@@ -230,12 +260,19 @@ def parse_shopify_orders_csv(
         cancelled_rows_excluded = int(cancelled_mask.sum())
         work = work.loc[~cancelled_mask].copy()
 
-    # Parse timezone-aware Shopify timestamps cleanly to calendar dates
-    raw_dates = work[date_col]
-    parsed_dates = pd.to_datetime(raw_dates, errors="coerce", utc=True)
-    if isinstance(parsed_dates.dtype, pd.DatetimeTZDtype):
-        parsed_dates = parsed_dates.dt.tz_convert(None)
-    work["_date"] = parsed_dates.dt.normalize()
+    # Shopify timestamps are in the store's own time zone ("2026-08-01 00:52 +1100").
+    # Keep that local calendar day; converting to UTC would move late-night and
+    # early-morning sales onto the wrong day.
+    raw_dates = work[date_col].astype("string").str.strip()
+    local_day = pd.to_datetime(
+        raw_dates.str.extract(r"^(\d{4}-\d{2}-\d{2})", expand=False),
+        format="%Y-%m-%d",
+        errors="coerce",
+    )
+    fallback = pd.to_datetime(raw_dates, errors="coerce", utc=True)
+    if isinstance(fallback.dtype, pd.DatetimeTZDtype):
+        fallback = fallback.dt.tz_convert(None)
+    work["_date"] = local_day.fillna(fallback).dt.normalize()
     work["_sku"] = work[sku_col].astype("string").str.strip().replace("", pd.NA)
     work["_qty"] = pd.to_numeric(work[qty_col], errors="coerce")
 
@@ -256,6 +293,7 @@ def parse_shopify_orders_csv(
     stats = {
         "order_rows_read": order_rows_read,
         "cancelled_rows_excluded": cancelled_rows_excluded,
+        "order_level_fields_filled": order_level_fields_filled,
     }
     return daily_orders, stats
 
@@ -285,6 +323,26 @@ def merge_shopify_exports(
     )
 
     catalog_skus = set(catalog_df["product_id"])
+
+    # Match order SKUs that differ from the catalog only by letter case or
+    # stray spaces ("cbl-jmp-nvy-m " -> "CBL-JMP-NVY-M"). Skipped when two
+    # catalog SKUs would collide, so distinct products are never merged.
+    folded: dict[str, list[str]] = {}
+    for sku in catalog_skus:
+        folded.setdefault(sku.strip().casefold(), []).append(sku)
+    def _canonical(sku: str) -> str:
+        if sku in catalog_skus:
+            return sku
+        candidates = folded.get(sku.strip().casefold(), [])
+        return candidates[0] if len(candidates) == 1 else sku
+    canonical = orders_df["product_id"].map(_canonical)
+    order_lines_sku_normalized = int((canonical != orders_df["product_id"]).sum())
+    if order_lines_sku_normalized:
+        orders_df = (
+            orders_df.assign(product_id=canonical)
+            .groupby(["product_id", "date"], as_index=False)["units_sold"]
+            .sum()
+        )
     order_skus = set(orders_df["product_id"])
     matched_sku_list = sorted(catalog_skus & order_skus)
     unmatched_order_skus = tuple(sorted(order_skus - catalog_skus))
@@ -356,6 +414,11 @@ def merge_shopify_exports(
         date_start=min_date.strftime("%Y-%m-%d"),
         date_end=max_date.strftime("%Y-%m-%d"),
         final_daily_rows=len(cleaned_df),
+        order_level_fields_filled=order_stats["order_level_fields_filled"],
+        order_lines_sku_normalized=order_lines_sku_normalized,
+        skus_missing_cost=tuple(
+            sku for sku in prod_stats["skus_missing_cost"] if sku in set(matched_sku_list)
+        ),
     )
     return cleaned_df, cleaning_report, merge_report
 

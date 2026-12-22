@@ -53,7 +53,7 @@ from utils.shop_store import get_storage_backend
 
 load_dotenv()
 
-API_VERSION = "3.6.0"
+API_VERSION = "3.6.1"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 
@@ -365,6 +365,7 @@ async def shopify_merge_and_forecast(
             "merge_report": {
                 **asdict(merge_report),
                 "unmatched_order_skus": list(merge_report.unmatched_order_skus),
+                "skus_missing_cost": list(merge_report.skus_missing_cost),
             },
             "cleaning_report": asdict(cleaning_report),
             "sales_summary": compute_sales_summary(cleaned_df),

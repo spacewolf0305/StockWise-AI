@@ -381,8 +381,9 @@ def build_supplier_purchase_orders(
             "case_pack_size": r.case_pack_size,
             "cases_to_order": r.cases_to_order,
             "moq": r.moq,
-            "unit_cost": r.unit_cost,
-            "estimated_po_cost": r.estimated_po_cost,
+            # No cost price on file: leave the cost blank rather than print a $0 order.
+            "unit_cost": r.unit_cost if (r.unit_cost or 0) > 0 else None,
+            "estimated_po_cost": r.estimated_po_cost if (r.unit_cost or 0) > 0 else None,
             "lead_time_days": r.lead_time_days,
         }
         for r in recommendations
