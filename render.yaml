@@ -8,6 +8,10 @@ services:
     startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      # Production mode: hides /docs, adds HSTS, refuses to start without the
+      # API key and token encryption key. (Render also sets RENDER=true.)
+      - key: STOCKWISE_ENV
+        value: "production"
       - key: PYTHON_VERSION
         value: "3.12.8"
       - key: STOCKWISE_API_KEY

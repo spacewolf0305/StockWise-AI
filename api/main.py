@@ -9,7 +9,7 @@ stateless, in-memory HTTP endpoints ready for:
 
 Run locally with:
     uvicorn api.main:app --reload
-Interactive Swagger docs:
+Interactive Swagger docs (local only, hidden in production):
     http://127.0.0.1:8000/docs
 """
 
@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from io import BytesIO
 from typing import Any
@@ -26,12 +28,15 @@ import pandas as pd
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html, get_swagger_ui_oauth2_redirect_html
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from api.security import SecurityMiddleware, check_production_config, is_production
+from api.shopify_app import assistant_with_daily_cap
 from api.shopify_app import router as shopify_app_router
 
 from models.baseline_forecaster import train_and_evaluate_baselines
-from services.genai_assistant import StockWiseAssistant
 from services.inventory_engine import (
     InventoryRecommendation,
     build_inventory_report,
@@ -48,7 +53,7 @@ from utils.shop_store import get_storage_backend
 
 load_dotenv()
 
-API_VERSION = "3.4.0"
+API_VERSION = "3.5.0"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 
@@ -63,6 +68,17 @@ ALLOWED_CORS_ORIGINS = [
     origin.strip() for origin in _raw_cors_origins.split(",") if origin.strip()
 ]
 
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # In production, crash at startup rather than run without the API key or
+    # the store-key encryption key.
+    check_production_config()
+    yield
+
+
 app = FastAPI(
     title="StockWise AI API",
     description=(
@@ -70,8 +86,16 @@ app = FastAPI(
         "MOQ/case-pack reorder math, and grounded Gemini explanations."
     ),
     version=API_VERSION,
+    lifespan=lifespan,
+    # The docs routes are added below so they can be switched off in production.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
+# Added before CORS so CORS stays the outermost layer and its headers also
+# reach 429 responses.
+app.add_middleware(SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_CORS_ORIGINS,
@@ -120,7 +144,14 @@ def verify_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key
     """Enforce constant-time X-API-Key auth whenever STOCKWISE_API_KEY is configured."""
     expected_key = os.getenv("STOCKWISE_API_KEY", "").strip()
     if not expected_key:
-        # Local dev / unconfigured mode allows open local testing
+        if is_production():
+            # Never run the API unlocked in production, even if the key goes missing.
+            logger.error("STOCKWISE_API_KEY is not set; refusing API request.")
+            raise HTTPException(
+                status_code=503,
+                detail="API is temporarily unavailable: server configuration is incomplete.",
+            )
+        # Local development only: no key configured means open local testing.
         return
     if not x_api_key or not hmac.compare_digest(x_api_key, expected_key):
         raise HTTPException(
@@ -191,12 +222,48 @@ def _forecast_and_recommend(
 @app.api_route("/", methods=["GET", "HEAD"], tags=["System"])
 def root() -> dict[str, str]:
     """Basic API discovery metadata."""
-    return {
+    info = {
         "service": "stockwise-ai-api",
         "version": API_VERSION,
-        "docs": "/docs",
         "health": "/health",
     }
+    if not is_production():
+        info["docs"] = "/docs"
+    return info
+
+
+def _docs_enabled() -> None:
+    """The API docs list every route, so they stay local-only."""
+    if is_production():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@app.get("/openapi.json", include_in_schema=False)
+def openapi_schema() -> JSONResponse:
+    _docs_enabled()
+    return JSONResponse(app.openapi())
+
+
+@app.get("/docs", include_in_schema=False)
+def swagger_docs() -> HTMLResponse:
+    _docs_enabled()
+    return get_swagger_ui_html(
+        openapi_url="/openapi.json",
+        title=f"{app.title} - Docs",
+        oauth2_redirect_url="/docs/oauth2-redirect",
+    )
+
+
+@app.get("/docs/oauth2-redirect", include_in_schema=False)
+def swagger_oauth2_redirect() -> HTMLResponse:
+    _docs_enabled()
+    return get_swagger_ui_oauth2_redirect_html()
+
+
+@app.get("/redoc", include_in_schema=False)
+def redoc_docs() -> HTMLResponse:
+    _docs_enabled()
+    return get_redoc_html(openapi_url="/openapi.json", title=f"{app.title} - ReDoc")
 
 
 @app.api_route("/health", methods=["GET", "HEAD"], tags=["System"])
@@ -418,6 +485,7 @@ async def assistant_ask_csv(
     """Answer an inventory question strictly grounded in an uploaded CSV/Excel file."""
     raw_bytes = await _read_upload_bytes(file)
     filename = file.filename or "upload.csv"
+    assistant, limit_note = assistant_with_daily_cap("api")
 
     def _run_pipeline() -> dict[str, Any]:
         raw_df = load_tabular_file(BytesIO(raw_bytes), filename=filename)
@@ -430,7 +498,6 @@ async def assistant_ask_csv(
             test_days=60,
         )
         summary = compute_sales_summary(cleaned_df)
-        assistant = StockWiseAssistant()
         response = assistant.answer_inventory_question(
             question=question,
             recommendations=recs,
@@ -443,7 +510,7 @@ async def assistant_ask_csv(
             "risks_and_limitations": list(response.risks_and_limitations),
             "used_llm": response.used_llm,
             "model_name": response.model_name,
-            "status_note": response.status_note,
+            "status_note": limit_note or response.status_note,
         }
 
     try:

@@ -49,6 +49,13 @@ def get_storage_backend(db_path: str | Path | None = None) -> str:
     return "postgresql" if _resolve_database_url(db_path) else "sqlite"
 
 
+def _is_production() -> bool:
+    # Same rule as api.security.is_production; utils/ doesn't import from api/.
+    if os.getenv("STOCKWISE_ENV", "").strip().lower() in {"production", "prod"}:
+        return True
+    return bool(os.getenv("RENDER", "").strip())
+
+
 def _build_fernet() -> Fernet | None:
     """Build a Fernet instance from SHOPIFY_TOKEN_ENCRYPTION_KEY (if configured)."""
     raw = os.getenv("SHOPIFY_TOKEN_ENCRYPTION_KEY", "").strip()
@@ -67,6 +74,11 @@ def _encrypt_value(value: str | None) -> str | None:
         return value
     fernet = _build_fernet()
     if fernet is None:
+        if _is_production():
+            raise RuntimeError(
+                "SHOPIFY_TOKEN_ENCRYPTION_KEY is not set; refusing to store a Shopify "
+                "token unencrypted in production."
+            )
         return value
     token = fernet.encrypt(value.encode("utf-8")).decode("utf-8")
     return f"{ENC_PREFIX}{token}"

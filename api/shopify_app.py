@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
+from api.security import AI_USAGE, is_production
 from models.baseline_forecaster import train_and_evaluate_baselines
 from services.genai_assistant import StockWiseAssistant
 from services.inventory_engine import (
@@ -419,11 +420,48 @@ async def _load_shop_or_demo_data(
     return recs, po_df, "Shopify Demo Preview", notice, active_shop
 
 
-def _build_shopify_csp_header(shop_domain: str) -> str:
-    """Return Shopify-required frame-ancestors CSP header for embedded apps."""
+AI_LIMIT_NOTE = (
+    "Today's AI answer limit has been reached, so this is the built-in summary "
+    "from your forecast numbers. Full AI answers are back tomorrow."
+)
+
+
+def assistant_with_daily_cap(pool: str) -> tuple[StockWiseAssistant, str | None]:
+    """Return the assistant to use, plus a note if today's AI pool is used up.
+
+    Once the pool is empty we hand back an assistant with no Gemini key, which
+    answers from the deterministic summary instead of making a paid call.
+    """
+    assistant = StockWiseAssistant()
+    if assistant.is_configured and not AI_USAGE.try_use(pool):
+        return StockWiseAssistant(api_key=""), AI_LIMIT_NOTE
+    return assistant, None
+
+
+def _build_shopify_csp_header(shop_domain: str, script_nonce: str | None = None) -> str:
+    """Content-Security-Policy for the embedded dashboard.
+
+    frame-ancestors is what Shopify requires for embedded apps. The rest locks
+    the page down: scripts only run if they carry this response's nonce, and
+    the page can only talk to our own server.
+    """
     if shop_domain and is_valid_shop_domain(shop_domain):
-        return f"frame-ancestors https://{shop_domain} https://admin.shopify.com;"
-    return "frame-ancestors 'self' https://admin.shopify.com;"
+        frame_ancestors = f"frame-ancestors https://{shop_domain} https://admin.shopify.com;"
+    else:
+        frame_ancestors = "frame-ancestors 'self' https://admin.shopify.com;"
+    if script_nonce is None:
+        return frame_ancestors
+    return (
+        "default-src 'self'; "
+        f"script-src 'nonce-{script_nonce}'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'self'; "
+        f"{frame_ancestors}"
+    )
 
 
 def _render_dashboard_html(
@@ -434,6 +472,7 @@ def _render_dashboard_html(
     is_installed: bool,
     billing_plan: str = "free",
     session_token: str = "",
+    script_nonce: str = "",
 ) -> str:
     """Render a clean, modern dark-theme merchant dashboard HTML page."""
     critical = sum(1 for r in recs if r.risk_level == "CRITICAL")
@@ -483,12 +522,13 @@ def _render_dashboard_html(
     elif is_installed:
         plan_pill = "<span class='pill'>Free Plan · Up to 15 SKUs</span>"
         upgrade_btn = (
-            "<button class='btn btn-primary' onclick='upgradePro()'>"
+            "<button id='upgrade-btn' type='button' class='btn btn-primary'>"
             "Upgrade to Pro ($19/mo · 14-day free trial)</button>"
         )
     else:
         plan_pill = ""
         upgrade_btn = "<a class='btn btn-primary' href='/shopify/app?demo=true'>Refresh Demo</a>"
+    docs_link = "" if is_production() else ' · <a href="/docs">API Docs</a>'
     shop_js = _js_string(active_shop)
     session_js = _js_string(session_token)
     demo_js = "false" if is_installed else "true"
@@ -636,8 +676,8 @@ def _render_dashboard_html(
   </section>
 
   <section class="toolbar">
-    <input id="sku-search" class="input" type="search" placeholder="Search by SKU or product name..." oninput="filterRows()" />
-    <select id="risk-filter" class="select" onchange="filterRows()">
+    <input id="sku-search" class="input" type="search" placeholder="Search by SKU or product name..." />
+    <select id="risk-filter" class="select">
       <option value="ALL">All Risk Tiers</option>
       <option value="CRITICAL">CRITICAL</option>
       <option value="HIGH">HIGH</option>
@@ -671,11 +711,11 @@ def _render_dashboard_html(
     <h2>AI Inventory Advisor</h2>
     <div class="muted">Ask a question grounded strictly in your current forecasts and stock levels (never invents figures).</div>
     <div class="chips">
-      <button type="button" class="chip" onclick="quickAsk('Which SKUs risk stockout first?')">Which SKUs risk stockout first?</button>
-      <button type="button" class="chip" onclick="quickAsk('Summarize my top reorder priorities')">Summarize my top reorder priorities</button>
-      <button type="button" class="chip" onclick="quickAsk('Which products are overstocked?')">Which products are overstocked?</button>
+      <button type="button" class="chip" data-question="Which SKUs risk stockout first?">Which SKUs risk stockout first?</button>
+      <button type="button" class="chip" data-question="Summarize my top reorder priorities">Summarize my top reorder priorities</button>
+      <button type="button" class="chip" data-question="Which products are overstocked?">Which products are overstocked?</button>
     </div>
-    <form class="ask-row" onsubmit="askAdvisor(event)">
+    <form id="ask-form" class="ask-row">
       <input id="ai-question" class="input" type="text" maxlength="400" placeholder="e.g., How many units should I reorder this week?" required />
       <button id="ai-submit" class="btn btn-primary" type="submit">Ask Advisor</button>
     </form>
@@ -684,10 +724,10 @@ def _render_dashboard_html(
 
   <footer>
     <div>Forecasts are evaluated on a chronological holdout window (not guaranteed). Read-only access to products, inventory &amp; order quantities.</div>
-    <div><a href="/shopify/privacy">Privacy Policy</a> · <a href="/shopify/support">Support</a> · <a href="/docs">API Docs</a></div>
+    <div><a href="/shopify/privacy">Privacy Policy</a> · <a href="/shopify/support">Support</a>{docs_link}</div>
   </footer>
 </div>
-<script>
+<script nonce="{script_nonce}">
 function filterRows() {{
   const q = (document.getElementById('sku-search').value || '').trim().toLowerCase();
   const risk = document.getElementById('risk-filter').value;
@@ -775,6 +815,17 @@ async function upgradePro() {{
     }}
   }}
 }}
+
+// Wired up here instead of inline handler attributes, so the page's
+// Content-Security-Policy can block every script that lacks our nonce.
+document.getElementById('sku-search').addEventListener('input', filterRows);
+document.getElementById('risk-filter').addEventListener('change', filterRows);
+document.getElementById('ask-form').addEventListener('submit', askAdvisor);
+document.querySelectorAll('.chip[data-question]').forEach((chip) => {{
+  chip.addEventListener('click', () => quickAsk(chip.dataset.question));
+}});
+const upgradeBtn = document.getElementById('upgrade-btn');
+if (upgradeBtn) upgradeBtn.addEventListener('click', upgradePro);
 </script>
 </body>
 </html>"""
@@ -885,6 +936,7 @@ async def shopify_app_dashboard(
         _, api_secret, _, _ = _get_shopify_config()
         session_token = _mint_session_token(active_shop, api_secret)
     billing_plan = str((shop_record or {}).get("billing_plan") or "free")
+    script_nonce = secrets.token_urlsafe(16)
 
     if is_installed:
         try:
@@ -905,11 +957,12 @@ async def shopify_app_dashboard(
         is_installed=is_installed,
         billing_plan=billing_plan,
         session_token=session_token,
+        script_nonce=script_nonce,
     )
     return HTMLResponse(
         content=html_body,
         status_code=200,
-        headers={"Content-Security-Policy": _build_shopify_csp_header(active_shop)},
+        headers={"Content-Security-Policy": _build_shopify_csp_header(active_shop, script_nonce)},
     )
 
 
@@ -937,8 +990,9 @@ async def shopify_app_ask(payload: ShopifyAskRequest, request: Request) -> dict[
         "total_suggested_reorder_units": sum(int(r.suggested_reorder_qty) for r in recs),
     }
 
+    assistant, limit_note = assistant_with_daily_cap(clean_shop if authorized else "demo")
+
     def _run_assistant() -> dict[str, Any]:
-        assistant = StockWiseAssistant()
         response = assistant.answer_inventory_question(
             question=payload.question,
             recommendations=recs,
@@ -951,7 +1005,7 @@ async def shopify_app_ask(payload: ShopifyAskRequest, request: Request) -> dict[
             "risks_and_limitations": list(response.risks_and_limitations),
             "used_llm": response.used_llm,
             "model_name": response.model_name,
-            "status_note": response.status_note,
+            "status_note": limit_note or response.status_note,
         }
 
     try:
