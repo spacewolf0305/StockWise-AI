@@ -99,9 +99,14 @@ def bucket_for_path(path: str) -> str | None:
         return "ai"
     if path.startswith("/api/v1/"):
         return "heavy"
-    if path in {"/shopify/install", "/shopify/callback", "/shopify/billing/upgrade"}:
+    if path in {
+        "/shopify/install",
+        "/shopify/callback",
+        "/shopify/session/exchange",
+        "/shopify/billing/upgrade",
+    }:
         return "auth"
-    if path in {"/shopify/app", "/shopify/app/po.csv"}:
+    if path in {"/shopify/app", "/shopify/app/po.csv", "/shopify/app/po-link"}:
         return "page"
     return "default"
 

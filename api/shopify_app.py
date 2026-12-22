@@ -33,10 +33,13 @@ from services.shopify_client import (
     build_panel_from_shopify_admin_payload,
     create_pro_subscription,
     exchange_code_for_expiring_token,
+    exchange_id_token_for_offline_token,
     fetch_active_subscription_plan,
+    fetch_is_development_store,
     fetch_shop_inventory_and_orders,
     is_valid_shop_domain,
     refresh_shop_access_token,
+    verify_id_token,
     verify_oauth_hmac,
     verify_webhook_hmac,
 )
@@ -49,10 +52,11 @@ logger = logging.getLogger(__name__)
 SHOPIFY_SCOPES = "read_products,read_orders,read_inventory"
 MIN_FORECAST_DAYS = 60
 STATE_TTL_SECONDS = 600  # 10 minutes
-SESSION_TTL_SECONDS = 3600  # app session token lifetime after a verified Shopify launch
 LAUNCH_HMAC_MAX_AGE_SECONDS = 3600  # reject replayed Shopify launch URLs older than this
-SESSION_HEADER = "x-stockwise-session"
-SESSION_QUERY_PARAM = "sw_session"  # not "session": Shopify uses that name in launch URLs
+# A download link for the PO CSV works once, for one shop, for this many seconds.
+DOWNLOAD_TICKET_TTL_SECONDS = 60
+DOWNLOAD_TICKET_PARAM = "dl"
+APP_BRIDGE_SRC = "https://cdn.shopify.com/shopifycloud/app-bridge.js"
 CACHE_TTL_SECONDS = 300  # 5 minutes
 MAX_CACHE_ENTRIES = 32
 
@@ -101,13 +105,31 @@ def _evict_shop_cache(shop_domain: str) -> None:
         _FORECAST_CACHE.pop(f"shop:{normalized}", None)
 
 
-def _get_shopify_config() -> tuple[str, str, str, bool]:
-    """Read Shopify App credentials & runtime configuration from environment."""
+def _get_shopify_config() -> tuple[str, str, str, str]:
+    """Read Shopify App credentials & runtime configuration from environment.
+
+    The last value is the billing mode:
+    - "auto" (default): test charges for Partner development stores, real
+      charges for every other store.
+    - "test": always test charges (SHOPIFY_BILLING_TEST_MODE=true).
+    - "live": always real charges (SHOPIFY_BILLING_TEST_MODE=false).
+    """
     api_key = os.getenv("SHOPIFY_API_KEY", "").strip()
     api_secret = os.getenv("SHOPIFY_API_SECRET", "").strip()
     app_url = os.getenv("SHOPIFY_APP_URL", "https://stockwise-ai-api.onrender.com").rstrip("/")
-    test_mode = os.getenv("SHOPIFY_BILLING_TEST_MODE", "true").strip().lower() != "false"
-    return api_key, api_secret, app_url, test_mode
+    raw_mode = os.getenv("SHOPIFY_BILLING_TEST_MODE", "auto").strip().lower()
+    if raw_mode in {"true", "1", "yes", "test"}:
+        billing_mode = "test"
+    elif raw_mode in {"false", "0", "no", "live"}:
+        billing_mode = "live"
+    else:
+        billing_mode = "auto"
+    return api_key, api_secret, app_url, billing_mode
+
+
+def _embedded_app_url(shop: str, api_key: str) -> str:
+    """Where the merchant opens StockWise inside their Shopify admin."""
+    return f"https://{shop}/admin/apps/{api_key}"
 
 
 def _sign_state(shop: str, api_secret: str) -> str:
@@ -140,34 +162,66 @@ def _verify_state(state: str, shop: str, api_secret: str) -> bool:
     return hmac.compare_digest(expected_sig, provided_sig)
 
 
-def _mint_session_token(shop: str, api_secret: str) -> str:
-    """Issue a short-lived token proving this browser opened the app for `shop`."""
-    exp = str(int(time.time()) + SESSION_TTL_SECONDS)
-    payload = f"session.{exp}.{shop.lower()}"
+_USED_DOWNLOAD_TICKETS: dict[str, float] = {}
+
+
+def _mint_download_ticket(shop: str, api_secret: str) -> str:
+    """A one-time, 60-second ticket that lets a plain link download this shop's PO CSV.
+
+    Browsers can't attach the session token to a normal link, and building the
+    file in the page (blob downloads) fails inside the Shopify admin on some
+    browsers. The ticket only unlocks this one file, once, for one minute.
+    """
+    exp = str(int(time.time()) + DOWNLOAD_TICKET_TTL_SECONDS)
+    nonce = secrets.token_urlsafe(12)
+    payload = f"po-download.{exp}.{nonce}.{shop.lower()}"
     sig = hmac.new(api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
+    return f"{exp}.{nonce}.{sig}"
 
 
-def _verify_session_token(token: str | None, shop: str, api_secret: str) -> bool:
-    if not token or not api_secret:
+def _redeem_download_ticket(ticket: str | None, shop: str, api_secret: str) -> bool:
+    if not ticket or not api_secret:
         return False
-    parts = token.split(".")
-    if len(parts) != 2:
+    parts = ticket.split(".")
+    if len(parts) != 3:
         return False
-    exp_str, provided_sig = parts
+    exp_str, nonce, provided_sig = parts
     try:
         exp = int(exp_str)
     except ValueError:
         return False
-    if exp < int(time.time()):
+    now = time.time()
+    if exp < now:
         return False
-    payload = f"session.{exp_str}.{shop.lower()}"
+    payload = f"po-download.{exp_str}.{nonce}.{shop.lower()}"
     expected_sig = hmac.new(
         api_secret.encode("utf-8"),
         payload.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected_sig, provided_sig)
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        return False
+    for used, used_exp in list(_USED_DOWNLOAD_TICKETS.items()):
+        if used_exp < now:
+            del _USED_DOWNLOAD_TICKETS[used]
+    if nonce in _USED_DOWNLOAD_TICKETS:
+        return False
+    _USED_DOWNLOAD_TICKETS[nonce] = float(exp)
+    return True
+
+
+def _bearer_token(request: Request) -> str | None:
+    header = request.headers.get("authorization", "")
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() != "bearer" or not value.strip():
+        return None
+    return value.strip()
+
+
+def _shop_from_id_token(token: str | None) -> str | None:
+    """Verify a Shopify ID token against our app credentials; return its shop."""
+    api_key, api_secret, _, _ = _get_shopify_config()
+    return verify_id_token(token, api_key, api_secret)
 
 
 def _is_fresh_shopify_launch(params: dict[str, str], shop: str, api_secret: str) -> bool:
@@ -184,19 +238,22 @@ def _is_fresh_shopify_launch(params: dict[str, str], shop: str, api_secret: str)
 
 
 def _request_is_authorized_for_shop(request: Request, shop: str) -> bool:
-    """Only a Shopify-signed launch or our own session token may read live shop data.
+    """Only Shopify itself can unlock a store's live data.
 
-    Without this, anyone who knows a merchant's *.myshopify.com domain could pass
-    ?shop=... and read that store's products, forecasts and purchase orders.
+    Accepted proof: a Shopify ID token (App Bridge session token) in the
+    Authorization header, or the Shopify-signed URL the admin uses to open the
+    app. Without this, anyone who knows a merchant's *.myshopify.com domain
+    could pass ?shop=... and read that store's products and purchase orders.
     """
     if not shop or not is_valid_shop_domain(shop):
         return False
     _, api_secret, _, _ = _get_shopify_config()
     if not api_secret:
         return False
-    token = request.headers.get(SESSION_HEADER) or request.query_params.get(SESSION_QUERY_PARAM)
-    if _verify_session_token(token, shop, api_secret):
-        return True
+    bearer = _bearer_token(request)
+    if bearer is not None:
+        # A token for another store never falls back to the URL check.
+        return _shop_from_id_token(bearer) == shop
     return _is_fresh_shopify_launch(dict(request.query_params), shop, api_secret)
 
 
@@ -438,7 +495,11 @@ def assistant_with_daily_cap(pool: str) -> tuple[StockWiseAssistant, str | None]
     return assistant, None
 
 
-def _build_shopify_csp_header(shop_domain: str, script_nonce: str | None = None) -> str:
+def _build_shopify_csp_header(
+    shop_domain: str,
+    script_nonce: str | None = None,
+    embedded: bool = False,
+) -> str:
     """Content-Security-Policy for the embedded dashboard.
 
     frame-ancestors is what Shopify requires for embedded apps. The rest locks
@@ -451,9 +512,11 @@ def _build_shopify_csp_header(shop_domain: str, script_nonce: str | None = None)
         frame_ancestors = "frame-ancestors 'self' https://admin.shopify.com;"
     if script_nonce is None:
         return frame_ancestors
+    # Inside the Shopify admin the page also loads App Bridge from Shopify's CDN.
+    script_hosts = " https://cdn.shopify.com" if embedded else ""
     return (
         "default-src 'self'; "
-        f"script-src 'nonce-{script_nonce}'; "
+        f"script-src 'nonce-{script_nonce}'{script_hosts}; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
@@ -464,6 +527,81 @@ def _build_shopify_csp_header(shop_domain: str, script_nonce: str | None = None)
     )
 
 
+def _app_bridge_head(api_key: str, script_nonce: str) -> str:
+    """App Bridge must be the first script in <head>, after the shopify-api-key meta tag."""
+    return (
+        f'<meta name="shopify-api-key" content="{html.escape(api_key, quote=True)}" />\n'
+        f'<script src="{APP_BRIDGE_SRC}" nonce="{script_nonce}"></script>\n'
+    )
+
+
+async def _connect_shop_with_id_token(shop: str, id_token: str) -> None:
+    """Token exchange: store an expiring offline token for a newly installed shop."""
+    api_key, api_secret, _, _ = _get_shopify_config()
+    token_data = await exchange_id_token_for_offline_token(
+        shop_domain=shop,
+        id_token=id_token,
+        api_key=api_key,
+        api_secret=api_secret,
+    )
+    expires_at = (
+        time.time() + float(token_data["expires_in"])
+        if token_data.get("expires_in") is not None
+        else None
+    )
+    upsert_shop(
+        shop_domain=shop,
+        access_token=token_data["access_token"],
+        scopes=token_data.get("scope") or SHOPIFY_SCOPES,
+        billing_plan="free",
+        refresh_token=token_data.get("refresh_token"),
+        expires_at=expires_at,
+    )
+    _evict_shop_cache(shop)
+
+
+def _render_connect_html(api_key: str, script_nonce: str) -> str:
+    """First open after a Shopify-managed install: swap the ID token for store access, then reload."""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+{_app_bridge_head(api_key, script_nonce)}<title>StockWise AI — Connecting your store</title>
+<style>
+  body {{ margin: 0; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background: #0e1117; color: #e6edf3; display: grid; place-items: center; min-height: 100vh; }}
+  .box {{ text-align: center; max-width: 420px; padding: 24px; }}
+  .muted {{ color: #8b949e; }}
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>Connecting StockWise AI to your store…</h2>
+  <p id="status" class="muted">This only happens the first time you open the app.</p>
+</div>
+<script nonce="{script_nonce}">
+(async () => {{
+  const status = document.getElementById('status');
+  try {{
+    const token = await window.shopify.idToken();
+    const res = await fetch('/shopify/session/exchange', {{
+      method: 'POST',
+      headers: {{ 'Authorization': 'Bearer ' + token }}
+    }});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Connection failed.');
+    window.location.reload();
+  }} catch (err) {{
+    status.textContent = 'Could not connect to your store (' + ((err && err.message) || 'unknown error') +
+      '). Please reload this page.';
+  }}
+}})();
+</script>
+</body>
+</html>"""
+
+
 def _render_dashboard_html(
     recs: list[InventoryRecommendation],
     mode_label: str,
@@ -471,8 +609,8 @@ def _render_dashboard_html(
     active_shop: str,
     is_installed: bool,
     billing_plan: str = "free",
-    session_token: str = "",
     script_nonce: str = "",
+    api_key: str = "",
 ) -> str:
     """Render a clean, modern dark-theme merchant dashboard HTML page."""
     critical = sum(1 for r in recs if r.risk_level == "CRITICAL")
@@ -508,11 +646,12 @@ def _render_dashboard_html(
             "</tr>"
         )
 
-    po_params = urlencode(
-        {"demo": "true"}
-        if not is_installed
-        else {"shop": active_shop, SESSION_QUERY_PARAM: session_token}
-    )
+    # Installed stores run inside the Shopify admin with App Bridge; the demo doesn't.
+    embedded = bool(is_installed and api_key)
+    if embedded:
+        po_button = "<button id='po-download' type='button' class='btn'>Download Supplier PO CSV</button>"
+    else:
+        po_button = "<a class='btn' href='/shopify/app/po.csv?demo=true'>Download Supplier PO CSV</a>"
     notice_html = (
         f"<div class='notice'>{html.escape(notice)}</div>" if notice else ""
     )
@@ -530,15 +669,15 @@ def _render_dashboard_html(
         upgrade_btn = "<a class='btn btn-primary' href='/shopify/app?demo=true'>Refresh Demo</a>"
     docs_link = "" if is_production() else ' · <a href="/docs">API Docs</a>'
     shop_js = _js_string(active_shop)
-    session_js = _js_string(session_token)
     demo_js = "false" if is_installed else "true"
+    app_bridge_tags = _app_bridge_head(api_key, script_nonce) if embedded else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>StockWise AI — Shopify Inventory Intelligence</title>
+{app_bridge_tags}<title>StockWise AI — Shopify Inventory Intelligence</title>
 <style>
   :root {{
     color-scheme: dark;
@@ -648,7 +787,7 @@ def _render_dashboard_html(
       <div class="subtitle">Honest 7-day &amp; 30-day ML demand forecasts · Privacy-first · Zero customer PII stored</div>
     </div>
     <div class="actions">
-      <a class="btn" href="/shopify/app/po.csv?{po_params}">Download Supplier PO CSV</a>
+      {po_button}
       {upgrade_btn}
     </div>
   </header>
@@ -724,10 +863,20 @@ def _render_dashboard_html(
 
   <footer>
     <div>Forecasts are evaluated on a chronological holdout window (not guaranteed). Read-only access to products, inventory &amp; order quantities.</div>
-    <div><a href="/shopify/privacy">Privacy Policy</a> · <a href="/shopify/support">Support</a>{docs_link}</div>
+    <div><a href="/shopify/privacy" target="_blank" rel="noopener">Privacy Policy</a> · <a href="/shopify/support" target="_blank" rel="noopener">Support</a>{docs_link}</div>
   </footer>
 </div>
 <script nonce="{script_nonce}">
+// Inside the Shopify admin, every request to our server carries a fresh
+// Shopify ID token from App Bridge. They last one minute, so never reuse one.
+async function authHeaders() {{
+  const headers = {{ 'Content-Type': 'application/json' }};
+  if (window.shopify && typeof window.shopify.idToken === 'function') {{
+    headers['Authorization'] = 'Bearer ' + await window.shopify.idToken();
+  }}
+  return headers;
+}}
+
 function filterRows() {{
   const q = (document.getElementById('sku-search').value || '').trim().toLowerCase();
   const risk = document.getElementById('risk-filter').value;
@@ -767,7 +916,7 @@ async function askAdvisor(ev) {{
   try {{
     const res = await fetch('/shopify/app/ask', {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json', 'X-StockWise-Session': {session_js} }},
+      headers: await authHeaders(),
       body: JSON.stringify({{ shop: {shop_js} || null, demo: {demo_js}, question }})
     }});
     const data = await res.json();
@@ -797,16 +946,14 @@ async function upgradePro() {{
   try {{
     const res = await fetch('/shopify/billing/upgrade', {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json', 'X-StockWise-Session': {session_js} }},
+      headers: await authHeaders(),
       body: JSON.stringify({{ shop: {shop_js} }})
     }});
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Billing request failed');
-    try {{
-      window.top.location.href = data.confirmation_url;
-    }} catch (_e) {{
-      window.location.href = data.confirmation_url;
-    }}
+    // Shopify's approval page has to open in the whole window, not inside the
+    // app's frame. App Bridge handles open(..., '_top') for embedded apps.
+    window.open(data.confirmation_url, '_top');
   }} catch (err) {{
     const msg = (err && err.message) ? err.message : 'Unable to start subscription upgrade.';
     if (statusEl) {{
@@ -826,6 +973,34 @@ document.querySelectorAll('.chip[data-question]').forEach((chip) => {{
 }});
 const upgradeBtn = document.getElementById('upgrade-btn');
 if (upgradeBtn) upgradeBtn.addEventListener('click', upgradePro);
+const poBtn = document.getElementById('po-download');
+if (poBtn) poBtn.addEventListener('click', downloadPurchaseOrders);
+
+async function downloadPurchaseOrders() {{
+  const statusEl = document.getElementById('billing-status');
+  poBtn.disabled = true;
+  try {{
+    const res = await fetch('/shopify/app/po-link', {{
+      method: 'POST',
+      headers: await authHeaders(),
+      body: JSON.stringify({{ shop: {shop_js} }})
+    }});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Download failed');
+    // A normal same-site link with a one-time ticket downloads reliably inside the admin.
+    const link = document.createElement('a');
+    link.href = data.url;
+    link.download = 'stockwise_purchase_orders.csv';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }} catch (err) {{
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Download error: ' + ((err && err.message) || 'please try again.');
+  }} finally {{
+    poBtn.disabled = false;
+  }}
+}}
 </script>
 </body>
 </html>"""
@@ -909,12 +1084,30 @@ async def shopify_callback(request: Request) -> RedirectResponse:
         expires_at=expires_at,
     )
     _evict_shop_cache(shop)
-    # Freshly authorized via OAuth, so hand the merchant a signed session for the dashboard.
-    session_token = _mint_session_token(shop, api_secret)
-    return RedirectResponse(
-        url=f"/shopify/app?{urlencode({'shop': shop, SESSION_QUERY_PARAM: session_token})}",
-        status_code=302,
-    )
+    # Back into the Shopify admin, which reopens the app with a fresh signed launch.
+    return RedirectResponse(url=_embedded_app_url(shop, api_key), status_code=302)
+
+
+@router.post("/session/exchange")
+async def shopify_session_exchange(request: Request) -> dict[str, Any]:
+    """Connect a store installed through Shopify-managed installation.
+
+    The page sends the App Bridge ID token as a Bearer token; we verify it and
+    trade it for an expiring offline access token (token exchange).
+    """
+    bearer = _bearer_token(request)
+    shop = _shop_from_id_token(bearer)
+    if shop is None or bearer is None:
+        raise HTTPException(status_code=401, detail="Open StockWise AI from your Shopify admin.")
+    if get_shop(shop) is None:
+        try:
+            await _connect_shop_with_id_token(shop, bearer)
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            logger.warning("Shopify token exchange failed for %s: %s", shop, exc)
+            raise HTTPException(status_code=502, detail="Shopify didn't confirm access. Please try again.") from exc
+    if get_shop(shop) is None:
+        raise HTTPException(status_code=500, detail="Store connection could not be saved.")
+    return {"connected": True, "shop": shop}
 
 
 @router.get("/app", response_class=HTMLResponse)
@@ -926,17 +1119,36 @@ async def shopify_app_dashboard(
     """Render embedded-friendly Shopify merchant demand forecasting dashboard."""
     clean_shop = _clean_shop(shop)
     authorized = bool(not demo and clean_shop and _request_is_authorized_for_shop(request, clean_shop))
+    api_key, _, _, _ = _get_shopify_config()
+    script_nonce = secrets.token_urlsafe(16)
+
+    if authorized and api_key and get_shop(clean_shop) is None:
+        # Opened from the admin by a store we have no access token for yet
+        # (Shopify-managed install). Shopify puts a fresh ID token in the URL;
+        # trade it now, or let the page fetch one through App Bridge.
+        id_token = request.query_params.get("id_token")
+        if id_token and _shop_from_id_token(id_token) == clean_shop:
+            try:
+                await _connect_shop_with_id_token(clean_shop, id_token)
+            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                logger.warning("Token exchange on launch failed for %s: %s", clean_shop, exc)
+        if get_shop(clean_shop) is None:
+            return HTMLResponse(
+                content=_render_connect_html(api_key, script_nonce),
+                status_code=200,
+                headers={
+                    "Content-Security-Policy": _build_shopify_csp_header(
+                        clean_shop, script_nonce, embedded=True
+                    )
+                },
+            )
+
     recs, _, mode_label, notice, active_shop = await _load_shop_or_demo_data(
         shop=clean_shop, demo=demo, authorized=authorized
     )
     shop_record = get_shop(active_shop) if authorized else None
     is_installed = shop_record is not None
-    session_token = ""
-    if is_installed:
-        _, api_secret, _, _ = _get_shopify_config()
-        session_token = _mint_session_token(active_shop, api_secret)
     billing_plan = str((shop_record or {}).get("billing_plan") or "free")
-    script_nonce = secrets.token_urlsafe(16)
 
     if is_installed:
         try:
@@ -956,13 +1168,18 @@ async def shopify_app_dashboard(
         active_shop=active_shop,
         is_installed=is_installed,
         billing_plan=billing_plan,
-        session_token=session_token,
         script_nonce=script_nonce,
+        api_key=api_key,
     )
+    embedded = bool(is_installed and api_key)
     return HTMLResponse(
         content=html_body,
         status_code=200,
-        headers={"Content-Security-Policy": _build_shopify_csp_header(active_shop, script_nonce)},
+        headers={
+            "Content-Security-Policy": _build_shopify_csp_header(
+                active_shop, script_nonce, embedded=embedded
+            )
+        },
     )
 
 
@@ -1022,7 +1239,14 @@ async def shopify_download_po_csv(
 ) -> Response:
     """Download actionable Supplier Purchase Orders CSV for a shop or demo preview."""
     clean_shop = _clean_shop(shop)
-    authorized = bool(not demo and clean_shop and _request_is_authorized_for_shop(request, clean_shop))
+    authorized = False
+    if not demo and clean_shop:
+        ticket = request.query_params.get(DOWNLOAD_TICKET_PARAM)
+        if ticket is not None:
+            _, api_secret, _, _ = _get_shopify_config()
+            authorized = _redeem_download_ticket(ticket, clean_shop, api_secret)
+        else:
+            authorized = _request_is_authorized_for_shop(request, clean_shop)
     _, po_df, _, _, _ = await _load_shop_or_demo_data(
         shop=clean_shop, demo=demo, authorized=authorized
     )
@@ -1032,6 +1256,26 @@ async def shopify_download_po_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="stockwise_purchase_orders.csv"'},
     )
+
+
+class ShopRequest(BaseModel):
+    """Request body naming the store a signed-in merchant is acting on."""
+
+    shop: str
+
+
+@router.post("/app/po-link")
+async def shopify_po_download_link(payload: ShopRequest, request: Request) -> dict[str, str]:
+    """Hand the signed-in merchant a one-time, 60-second link to their PO CSV."""
+    clean_shop = _clean_shop(payload.shop)
+    if not clean_shop:
+        raise HTTPException(status_code=400, detail="Invalid Shopify shop domain.")
+    if not _request_is_authorized_for_shop(request, clean_shop):
+        raise HTTPException(status_code=401, detail="Open StockWise AI from your Shopify admin first.")
+    _, api_secret, _, _ = _get_shopify_config()
+    ticket = _mint_download_ticket(clean_shop, api_secret)
+    query = urlencode({"shop": clean_shop, DOWNLOAD_TICKET_PARAM: ticket})
+    return {"url": f"/shopify/app/po.csv?{query}"}
 
 
 class BillingUpgradeRequest(BaseModel):
@@ -1055,14 +1299,20 @@ async def shopify_billing_upgrade(
     if record is None:
         raise HTTPException(status_code=404, detail="Shop is not installed yet.")
 
-    _, _, app_url, test_mode = _get_shopify_config()
+    api_key, _, _, billing_mode = _get_shopify_config()
     try:
         access_token = await _get_valid_access_token(clean_shop)
+        if billing_mode == "auto":
+            # Development stores can only approve test charges; everyone else pays.
+            test_charge = await fetch_is_development_store(clean_shop, access_token or "")
+        else:
+            test_charge = billing_mode == "test"
         confirmation_url = await create_pro_subscription(
             shop_domain=clean_shop,
             access_token=access_token or "",
-            return_url=f"{app_url}/shopify/app?shop={clean_shop}",
-            test_mode=test_mode,
+            # After approving, Shopify sends the merchant back into the app in their admin.
+            return_url=_embedded_app_url(clean_shop, api_key),
+            test_mode=test_charge,
         )
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         logger.warning("Shopify billing upgrade failed for %s: %s", clean_shop, exc)

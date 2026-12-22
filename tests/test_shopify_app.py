@@ -742,3 +742,86 @@ def test_shopify_app_toml_registers_all_mandatory_compliance_webhooks() -> None:
         assert path in toml_text
     assert "shpss_" not in toml_text
     assert "shpat_" not in toml_text
+
+
+def test_token_exchange_sends_shopify_id_token_grant() -> None:
+    """Managed install: ID token is traded for an expiring offline token."""
+    import asyncio
+    from urllib.parse import parse_qs
+
+    import httpx
+
+    from services.shopify_client import exchange_id_token_for_offline_token
+
+    seen: list[tuple[str, dict[str, list[str]]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), parse_qs(request.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "shpat_te_1",
+                "refresh_token": "shprt_te_1",
+                "expires_in": 3600,
+                "scope": "read_products,read_orders,read_inventory",
+            },
+        )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            result = await exchange_id_token_for_offline_token(
+                "brightline-practice.myshopify.com",
+                "header.payload.signature",
+                "client_id_1",
+                "client_secret_1",
+                client=mock_client,
+            )
+        assert result["access_token"] == "shpat_te_1"
+        assert result["refresh_token"] == "shprt_te_1"
+        url, body = seen[0]
+        assert url == "https://brightline-practice.myshopify.com/admin/oauth/access_token"
+        assert body == {
+            "client_id": ["client_id_1"],
+            "client_secret": ["client_secret_1"],
+            "grant_type": ["urn:ietf:params:oauth:grant-type:token-exchange"],
+            "subject_token": ["header.payload.signature"],
+            "subject_token_type": ["urn:ietf:params:oauth:token-type:id_token"],
+            "requested_token_type": ["urn:shopify:params:oauth:token-type:offline-access-token"],
+            "expiring": ["1"],
+        }
+
+    asyncio.run(_run())
+
+
+def test_fetch_is_development_store_reads_partner_development_flag() -> None:
+    import asyncio
+    import json as _json
+
+    import httpx
+    import pytest as _pytest
+
+    from services.shopify_client import fetch_is_development_store
+
+    answers = iter(
+        [
+            {"data": {"shop": {"plan": {"partnerDevelopment": True}}}},
+            {"data": {"shop": {"plan": {"partnerDevelopment": False}}}},
+            {"data": {"shop": {"plan": {}}}},
+        ]
+    )
+    queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries.append(_json.loads(request.content)["query"])
+        assert request.headers["X-Shopify-Access-Token"] == "shpat_x"
+        return httpx.Response(200, json=next(answers))
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            assert await fetch_is_development_store("dev.myshopify.com", "shpat_x", client=mock_client) is True
+            assert await fetch_is_development_store("real.myshopify.com", "shpat_x", client=mock_client) is False
+            with _pytest.raises(RuntimeError, match="plan"):
+                await fetch_is_development_store("odd.myshopify.com", "shpat_x", client=mock_client)
+        assert "partnerDevelopment" in queries[0]
+
+    asyncio.run(_run())

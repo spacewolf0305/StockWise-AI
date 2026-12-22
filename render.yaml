@@ -28,8 +28,9 @@ services:
         sync: false
       - key: SHOPIFY_API_SECRET
         sync: false
+      # auto: test charges for Partner development stores, real charges for real stores.
       - key: SHOPIFY_BILLING_TEST_MODE
-        value: "true"
+        value: "auto"
       - key: DATABASE_URL
         sync: false
       - key: SHOPIFY_TOKEN_ENCRYPTION_KEY

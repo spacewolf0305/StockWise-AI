@@ -9,9 +9,12 @@ Security design:
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
+import json
 import re
+import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -25,12 +28,86 @@ from utils.data_loader import clean_sales_data
 SHOPIFY_API_VERSION = "2026-10"
 SHOP_DOMAIN_REGEX = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]*\.myshopify\.com$")
 
+# ID tokens (a.k.a. session tokens) are compact JWS: three base64url segments, no padding.
+_JWT_SEGMENT_REGEX = re.compile(r"^[A-Za-z0-9_-]+$")
+# Seconds of clock difference tolerated between Shopify and this server on exp/nbf.
+ID_TOKEN_LEEWAY_SECONDS = 5
+TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
+ID_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id_token"
+OFFLINE_TOKEN_TYPE = "urn:shopify:params:oauth:token-type:offline-access-token"
+
 
 def is_valid_shop_domain(shop: str) -> bool:
     """Return True only for canonical *.myshopify.com hostnames (prevents SSRF)."""
     if not isinstance(shop, str):
         return False
     return bool(SHOP_DOMAIN_REGEX.fullmatch(shop.strip()))
+
+
+def _b64url_decode(segment: str) -> bytes:
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def verify_id_token(
+    token: str | None,
+    api_key: str,
+    api_secret: str,
+    now: float | None = None,
+) -> str | None:
+    """Check a Shopify ID token (App Bridge session token) and return its shop.
+
+    Follows Shopify's rules: HS256 signed with the app's client secret; exp in
+    the future; nbf in the past; aud is our client ID; dest is the store's
+    https origin and iss is that origin plus /admin. Returns the
+    *.myshopify.com domain, or None if anything is off.
+    """
+    if not token or not api_key or not api_secret:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or not all(_JWT_SEGMENT_REGEX.fullmatch(p) for p in parts):
+        return None
+    header_b64, payload_b64, signature_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64))
+        payload = json.loads(_b64url_decode(payload_b64))
+        signature = _b64url_decode(signature_b64)
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        return None
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return None
+    # Only HS256. Rejecting everything else blocks "alg: none" and key-confusion tricks.
+    if header.get("alg") != "HS256":
+        return None
+    expected = hmac.new(
+        api_secret.encode("utf-8"),
+        f"{header_b64}.{payload_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    if not hmac.compare_digest(expected, signature):
+        return None
+
+    current = time.time() if now is None else now
+    try:
+        exp = float(payload["exp"])
+        nbf = float(payload["nbf"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if exp <= current - ID_TOKEN_LEEWAY_SECONDS or nbf > current + ID_TOKEN_LEEWAY_SECONDS:
+        return None
+
+    aud = payload.get("aud")
+    if not (aud == api_key or (isinstance(aud, list) and api_key in aud)):
+        return None
+
+    dest = str(payload.get("dest") or "")
+    if not dest.startswith("https://"):
+        return None
+    shop = dest[len("https://"):].lower()
+    if not is_valid_shop_domain(shop) or dest.lower() != f"https://{shop}":
+        return None
+    if str(payload.get("iss") or "").lower() != f"https://{shop}/admin":
+        return None
+    return shop
 
 
 def verify_oauth_hmac(query_params: Mapping[str, str], api_secret: str) -> bool:
@@ -253,6 +330,45 @@ async def exchange_code_for_expiring_token(
         raise RuntimeError(
             f"Shopify token exchange failed (HTTP {resp.status_code})."
         )
+    return _parse_token_response(resp.json())
+
+
+async def exchange_id_token_for_offline_token(
+    shop_domain: str,
+    id_token: str,
+    api_key: str,
+    api_secret: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Token exchange: trade an App Bridge ID token for an expiring offline token.
+
+    This is how an app installed through Shopify-managed installation gets its
+    access token, with no OAuth redirect.
+    """
+    if not is_valid_shop_domain(shop_domain):
+        raise ValueError(f"Invalid Shopify shop domain: {shop_domain!r}")
+
+    endpoint = f"https://{shop_domain}/admin/oauth/access_token"
+    form_data = {
+        "client_id": api_key,
+        "client_secret": api_secret,
+        "grant_type": TOKEN_EXCHANGE_GRANT,
+        "subject_token": id_token,
+        "subject_token_type": ID_TOKEN_TYPE,
+        "requested_token_type": OFFLINE_TOKEN_TYPE,
+        "expiring": "1",
+    }
+
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        resp = await active_client.post(endpoint, data=form_data)
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    if resp.status_code != 200:
+        raise RuntimeError(f"Shopify token exchange failed (HTTP {resp.status_code}).")
     return _parse_token_response(resp.json())
 
 
@@ -549,6 +665,43 @@ async def create_pro_subscription(
     if not confirmation_url:
         raise RuntimeError("Shopify billing API did not return a confirmationUrl.")
     return str(confirmation_url)
+
+
+async def fetch_is_development_store(
+    shop_domain: str,
+    access_token: str,
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    """True for Partner development stores, which can only approve test charges."""
+    if not is_valid_shop_domain(shop_domain):
+        raise ValueError(f"Invalid Shopify shop domain: {shop_domain!r}")
+
+    endpoint = f"https://{shop_domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
+    headers = {
+        "X-Shopify-Access-Token": access_token,
+        "Content-Type": "application/json",
+    }
+    query = """
+    query StockWiseShopPlan {
+      shop {
+        plan {
+          partnerDevelopment
+        }
+      }
+    }
+    """
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        data = await _post_graphql(active_client, endpoint, headers, query, {})
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    plan = ((data.get("shop") or {}).get("plan")) or {}
+    if "partnerDevelopment" not in plan:
+        raise RuntimeError("Shopify did not return the store's plan.")
+    return bool(plan["partnerDevelopment"])
 
 
 async def fetch_active_subscription_plan(

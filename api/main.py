@@ -53,7 +53,7 @@ from utils.shop_store import get_storage_backend
 
 load_dotenv()
 
-API_VERSION = "3.5.0"
+API_VERSION = "3.6.0"
 MIN_FORECAST_DAYS = 60
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB defensive limit
 
